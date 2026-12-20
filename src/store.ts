@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Config } from "./config.js";
@@ -16,9 +16,6 @@ export function equal(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 const validId = /^[a-f0-9]{32}$/;
-export function validArtifact(file: string) {
-  return /^(document\.(pdf|typ|json)|page-[1-9]\d*\.png|document-(visual|editable)\.docx)$/.test(file);
-}
 export class Store {
   constructor(readonly cfg: Config) {}
   dir(id: string) { if (!validId.test(id)) throw new ToolError("Invalid document identifier"); return join(this.cfg.dataDir, id); }
@@ -28,13 +25,13 @@ export class Store {
       if (!validId.test(id)) continue;
       // Only remove generated job directories; don't follow symlinks.
       if (!(await lstat(this.dir(id))).isDirectory()) continue;
-      try { if ((await this.read(id)).expiresAt <= Date.now()) await rm(this.dir(id), { recursive: true }); } catch { /* Leave unfamiliar/corrupt data for the operator. */ }
+      try { if ((await this.read(id)).expiresAt <= Date.now()) await rm(this.dir(id), { recursive: true }); } catch { /* Leave unfamiliar/corrupt data for the user to inspect. */ }
     }
   }
   async create(spec: DocumentSpec) {
     await this.cleanup();
     const dirs = (await readdir(this.cfg.dataDir)).filter((id) => validId.test(id));
-    if (dirs.length >= this.cfg.maxDocuments) throw new ToolError("Document storage is full; wait for expiry or ask the operator to remove old jobs");
+    if (dirs.length >= this.cfg.maxDocuments) throw new ToolError(`Document storage is full (${this.cfg.maxDocuments} designs); wait for older designs to expire or delete old job folders in ${this.cfg.dataDir}`);
     const id = randomBytes(16).toString("hex"), key = randomBytes(32).toString("hex");
     await mkdir(this.dir(id), { mode: 0o700 });
     const record: SavedDocument = { id, keyHash: hash(key), createdAt: Date.now(), expiresAt: Date.now() + this.cfg.ttlMs, spec, pages: 0, exports: {} };
@@ -54,23 +51,5 @@ export class Store {
       if (!equal(r.keyHash, hash(match[2]!)) || r.expiresAt <= Date.now() || r.pages < 1) throw new Error();
       return r;
     } catch { throw new ToolError("Unknown or expired document"); }
-  }
-  sign(id: string, file: string, expires: number) {
-    return createHmac("sha256", this.cfg.downloadSecret).update(`${id}\n${file}\n${expires}`).digest("hex");
-  }
-  url(r: SavedDocument, file: string) {
-    if (!validArtifact(file)) throw new ToolError("Invalid artifact");
-    const expires = Math.min(r.expiresAt, Date.now() + 3600000);
-    return `${this.cfg.publicBaseUrl}/files/${r.id}/${file}?expires=${expires}&signature=${this.sign(r.id, file, expires)}`;
-  }
-  async download(id: string, file: string, expires: string, signature: string) {
-    if (!validId.test(id) || !validArtifact(file) || !/^\d{13}$/.test(expires) || !/^[a-f0-9]{64}$/.test(signature)) throw new ToolError("Invalid download link");
-    const exp = Number(expires);
-    if (exp <= Date.now() || !equal(signature, this.sign(id, file, exp))) throw new ToolError("Invalid or expired download link");
-    const r = await this.read(id);
-    if (r.expiresAt <= Date.now() || exp > r.expiresAt || r.pages < 1) throw new ToolError("Expired document");
-    const path = join(this.dir(id), file), stat = await lstat(path);
-    if (!stat.isFile()) throw new ToolError("Missing artifact");
-    return path;
   }
 }

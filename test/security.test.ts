@@ -1,43 +1,85 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { rm, writeFile, readFile, symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { config } from "../src/config.js";
 import { Store } from "../src/store.js";
+import { DocumentService, fileStem } from "../src/service.js";
 import { Gate, run } from "../src/process.js";
 import { sample, testConfig } from "./helpers.js";
 
-test("public deployment requires HTTPS, strong API key and signing secret", () => {
-  assert.throws(() => config({}), /MCP_API_KEY/);
-  assert.throws(() => config({ PUBLIC_BASE_URL: "https://docs.example.com", ALLOW_ANONYMOUS_LOCAL: "true" }), /MCP_API_KEY/);
-  assert.throws(() => config({ MCP_API_KEY: "short" }), /32 characters/);
-  assert.throws(() => config({ MCP_API_KEY: "a".repeat(32), PUBLIC_BASE_URL: "http://docs.example.com" }), /HTTPS/);
-  assert.throws(() => config({ MCP_API_KEY: "a".repeat(32), PUBLIC_BASE_URL: "https://docs.example.com" }), /DOWNLOAD_SECRET/);
-  assert.throws(() => config({ ALLOW_ANONYMOUS_LOCAL: "true", RENDER_DPI: "1000" }), /RENDER_DPI/);
-  assert.throws(() => config({ ALLOW_ANONYMOUS_LOCAL: "true", PUBLIC_BASE_URL: "http://user:secret@localhost/" }), /origin/);
-  assert.ok(config({ ALLOW_ANONYMOUS_LOCAL: "true", TYPST_BIN: "./.tools/typst" }).typst.startsWith("/"));
+test("local config uses stable per-user folders, bundled tools and fonts when present, and bounded limits", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "doculizer-root-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const plain = config({}, root, "linux");
+  assert.equal(plain.typst, "typst"); assert.equal(plain.wordcraft, "wordcraft-cli"); assert.deepEqual(plain.fontPaths, []);
+  assert.equal(plain.dataDir, join(homedir(), ".local", "share", "doculizer"));
+  assert.equal(plain.outputDir, join(homedir(), "Documents", "Doculizer"));
+  assert.equal(plain.ttlMs, 168 * 3600000);
+  assert.equal(config({ XDG_DATA_HOME: "/xdg" }, root, "linux").dataDir, resolve("/xdg/doculizer"));
+  assert.equal(config({ LOCALAPPDATA: "/local-app-data" }, root, "win32").dataDir, resolve("/local-app-data/Doculizer"));
+  assert.equal(config({}, root, "darwin").dataDir, join(homedir(), "Library", "Application Support", "Doculizer"));
+  const custom = config({ DATA_DIR: "./data-here", DOCULIZER_OUTPUT_DIR: "./saved-here" }, root, "linux");
+  assert.equal(custom.dataDir, resolve("data-here")); assert.equal(custom.outputDir, resolve("saved-here"));
+
+  await mkdir(join(root, "tools")); await mkdir(join(root, "fonts"));
+  for (const tool of ["typst.exe", "wordcraft-cli.exe"]) await writeFile(join(root, "tools", tool), "");
+  const bundled = config({}, root, "win32");
+  assert.equal(bundled.typst, join(root, "tools", "typst.exe")); assert.equal(bundled.wordcraft, join(root, "tools", "wordcraft-cli.exe"));
+  assert.deepEqual(bundled.fontPaths, [join(root, "fonts")]);
+  assert.equal(config({}, root, "linux").typst, "typst", "a Windows binary is not used on another platform");
+  assert.equal(config({ TYPST_BIN: "./elsewhere/typst" }, root, "win32").typst, resolve("elsewhere/typst"));
+  assert.equal(config({ TYPST_BIN: "typst-nightly" }, root, "win32").typst, "typst-nightly");
+  assert.throws(() => config({ RENDER_DPI: "1000" }, root), /RENDER_DPI/);
+  assert.throws(() => config({ DOCUMENT_TTL_HOURS: "0" }, root), /DOCUMENT_TTL_HOURS/);
 });
-test("document capabilities and scoped download signatures prevent cross-document and file access", async () => {
+test("document capabilities prevent cross-document access and expire", async () => {
   const cfg = await testConfig(), store = new Store(cfg);
   try {
     await store.init();
     const { record, documentKey } = await store.create(sample()); record.pages = 1; await store.save(record);
     assert.equal((await store.authorize(documentKey)).id, record.id);
     await assert.rejects(store.authorize(documentKey.slice(0, -1) + (documentKey.endsWith("0") ? "1" : "0")));
-    await writeFile(join(store.dir(record.id), "document.pdf"), "test");
-    const url = new URL(store.url(record, "document.pdf")), exp = url.searchParams.get("expires")!, sig = url.searchParams.get("signature")!;
-    assert.equal(await readFile(await store.download(record.id, "document.pdf", exp, sig), "utf8"), "test");
-    await assert.rejects(store.download(record.id, "document.typ", exp, sig));
-    await assert.rejects(store.download(record.id, "../record.json", exp, sig));
-    await assert.rejects(store.download(record.id, "record.json", exp, sig));
-    await assert.rejects(store.download(record.id, "document.pdf", "1000000000000", sig));
-    await symlink(join(store.dir(record.id), "record.json"), join(store.dir(record.id), "document.typ"));
-    const u = new URL(store.url(record, "document.typ"));
-    await assert.rejects(store.download(record.id, "document.typ", u.searchParams.get("expires")!, u.searchParams.get("signature")!));
+    await assert.rejects(store.authorize(`../${documentKey}`));
     record.expiresAt = Date.now() - 1; await store.save(record);
     await assert.rejects(store.authorize(documentKey));
     await store.cleanup(); await assert.rejects(store.read(record.id));
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+test("saved files get portable names, never overwrite, and require the requested export", async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  try {
+    await service.init();
+    const { record, documentKey } = await service.store.create({ ...sample(), title: 'Q3: "Budget" / Plan?.' }), dir = service.store.dir(record.id);
+    record.pages = 1; await service.store.save(record);
+    for (const file of ["document.pdf", "document.typ", "document.json", "document-editable.docx"]) await writeFile(join(dir, file), `content of ${file}`);
+    await assert.rejects(service.saveFiles(documentKey, ["pdf", "docx_editable"]), /no editable Word export yet.*nothing was saved/);
+    await assert.rejects(readdir(cfg.outputDir), { code: "ENOENT" });
+    await assert.rejects(service.saveFiles(documentKey, ["pdf"], "relative/folder"), /absolute/);
+    record.exports.editable = { mode: "editable", file: "document-editable.docx", warnings: [], page_count: 1, verification: "" }; await service.store.save(record);
+    const first = await service.saveFiles(documentKey, ["pdf", "docx_editable", "typst", "spec", "pdf"]);
+    assert.deepEqual(first.map(({ file, path }) => [file, path]), [
+      ["pdf", join(cfg.outputDir, "Q3 Budget Plan.pdf")], ["docx_editable", join(cfg.outputDir, "Q3 Budget Plan (editable).docx")],
+      ["typst", join(cfg.outputDir, "Q3 Budget Plan.typ")], ["spec", join(cfg.outputDir, "Q3 Budget Plan (spec).json")],
+    ]);
+    assert.equal(await readFile(first[0]!.path, "utf8"), "content of document.pdf");
+    await writeFile(join(cfg.outputDir, "Q3 Budget Plan (2).pdf"), "the user's own file");
+    const other = join(cfg.dataDir, "Elsewhere"), second = await service.saveFiles(documentKey, ["pdf"]), third = await service.saveFiles(documentKey, ["pdf"], other);
+    assert.equal(second[0]!.path, join(cfg.outputDir, "Q3 Budget Plan (3).pdf"));
+    assert.equal(await readFile(join(cfg.outputDir, "Q3 Budget Plan (2).pdf"), "utf8"), "the user's own file");
+    assert.equal(third[0]!.path, join(other, "Q3 Budget Plan.pdf"));
+    assert.deepEqual((await service.store.authorize(documentKey)).exports.editable?.file, "document-editable.docx");
+    assert.deepEqual(service.view(record, documentKey).saveable_files, ["pdf", "docx_editable", "typst", "spec"]);
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+test("file names from titles cannot escape the folder or use reserved names", () => {
+  assert.equal(fileStem("../../etc/passwd"), "etc passwd");
+  assert.equal(fileStem("a\\b:c*d?e\"f<g>h|i\u0001j"), "a b c d e f g h i j");
+  assert.equal(fileStem("  ...hidden. "), "hidden");
+  assert.equal(fileStem("CON"), "Document"); assert.equal(fileStem("lpt1.txt"), "Document"); assert.equal(fileStem("///"), "Document");
+  assert.equal(fileStem("Café 世界 👋"), "Café 世界 👋");
+  assert.equal(Array.from(fileStem("😀".repeat(200))).length, 80);
 });
 test("store enforces capacity and preserves unrelated files during cleanup", async () => {
   const cfg = await testConfig({ maxDocuments: 1 }), store = new Store(cfg);

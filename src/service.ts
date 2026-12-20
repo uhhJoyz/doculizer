@@ -1,5 +1,6 @@
-import { join } from "node:path";
-import { readFile, rm, writeFile, stat } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { constants } from "node:fs";
+import { copyFile, mkdir, readFile, rm, writeFile, stat } from "node:fs/promises";
 import { PNG } from "pngjs";
 import { documentInputSchema, documentSchema } from "./model.js";
 import { makeTypst } from "./typst.js";
@@ -20,7 +21,7 @@ export class DocumentService {
   constructor(readonly cfg: Config) { this.store = new Store(cfg); this.preferences = new PreferencesStore(cfg); this.colorTerms = new ColorTermsStore(cfg); this.gate = new Gate(cfg.concurrency); }
   async init() { await this.store.init(); }
   async availableFonts(): Promise<string[]> {
-    if (!this.fonts) this.fonts = new Set((await run(this.cfg.typst, ["fonts"], this.cfg.dataDir, this.cfg.timeoutMs)).trim().split(/\r?\n/));
+    if (!this.fonts) this.fonts = new Set((await this.typst(["fonts"], this.cfg.dataDir)).trim().split(/\r?\n/));
     return [...this.fonts];
   }
   async design(input: unknown) {
@@ -50,7 +51,10 @@ export class DocumentService {
       } catch (e) { await rm(dir, { recursive: true, force: true }); throw e; }
     });
   }
-  private typst(args: string[], cwd: string) { return run(this.cfg.typst, args, cwd, this.cfg.timeoutMs); }
+  // Bundled fonts supplement, never replace, the user's installed fonts.
+  private typst([command, ...args]: string[], cwd: string) {
+    return run(this.cfg.typst, [command!, ...this.cfg.fontPaths.flatMap((path) => ["--font-path", path]), ...args], cwd, this.cfg.timeoutMs);
+  }
   private wc(args: string[], cwd: string) { return run(this.cfg.wordcraft, args, cwd, this.cfg.timeoutMs); }
   async export(documentKey: string, mode: "visual" | "editable"): Promise<{ record: SavedDocument; info: ExportInfo }> {
     const record = await this.store.authorize(documentKey), key = record.id;
@@ -100,14 +104,53 @@ export class DocumentService {
     return {
       document_key: documentKey, title: record.spec.title, page_count: record.pages,
       expires_at: new Date(record.expiresAt).toISOString(),
-      pdf_url: this.store.url(record, "document.pdf"),
-      typst_url: this.store.url(record, "document.typ"),
-      spec_url: this.store.url(record, "document.json"),
-      preview_urls: Array.from({ length: record.pages }, (_, i) => this.store.url(record, `page-${i + 1}.png`)),
-      exports: Object.values(record.exports).map((i) => ({ ...i, download_url: this.store.url(record, i.file) })),
-      link_expiry: "Download links last at most 1 hour. Call get_document to refresh while the document exists.",
+      exports: Object.values(record.exports),
+      saveable_files: SAVE_FILE_KINDS.filter((file) => { const mode = SAVE_FILES[file].mode; return !mode || record.exports[mode]; }),
     };
   }
+  // Page images as data URLs for the preview card; returned outside the model's view.
+  async previews(record: SavedDocument): Promise<string[]> {
+    const dir = this.store.dir(record.id);
+    return Promise.all(Array.from({ length: record.pages }, async (_, i) => `data:image/png;base64,${(await readFile(join(dir, `page-${i + 1}.png`))).toString("base64")}`));
+  }
+  // Copy final deliverables out of the internal job directory. Existing user files
+  // are never overwritten; a numbered name is chosen instead.
+  async saveFiles(documentKey: string, files: SaveFile[], directory = this.cfg.outputDir) {
+    const record = await this.store.authorize(documentKey);
+    if (!isAbsolute(directory)) throw new ToolError("directory must be an absolute folder path");
+    const missing = files.map((file) => SAVE_FILES[file].mode).find((mode) => mode && !record.exports[mode]);
+    if (missing) throw new ToolError(`This design has no ${missing} Word export yet. Call export_docx with mode "${missing}" first; nothing was saved.`);
+    try { await mkdir(directory, { recursive: true }); }
+    catch (e) { throw new ToolError(`Cannot create folder ${directory}: ${(e as NodeJS.ErrnoException).code ?? "unknown error"}`); }
+    const stem = fileStem(record.spec.title), saved: { file: SaveFile; path: string }[] = [];
+    for (const file of new Set(files)) {
+      const { source, suffix, extension } = SAVE_FILES[file];
+      for (let n = 1; ; n++) {
+        const path = join(directory, `${stem}${suffix}${n > 1 ? ` (${n})` : ""}${extension}`);
+        try { await copyFile(join(this.store.dir(record.id), source), path, constants.COPYFILE_EXCL); saved.push({ file, path }); break; }
+        catch (e) {
+          const code = (e as NodeJS.ErrnoException).code;
+          if (code !== "EEXIST" || n >= 999) throw new ToolError(`Could not save ${file} to ${directory}: ${code ?? "unknown error"}. Already saved: ${saved.map((s) => s.path).join(", ") || "none"}.`);
+        }
+      }
+    }
+    return saved;
+  }
+}
+export const SAVE_FILE_KINDS = ["pdf", "docx_visual", "docx_editable", "typst", "spec"] as const;
+export type SaveFile = (typeof SAVE_FILE_KINDS)[number];
+const SAVE_FILES: Record<SaveFile, { source: string; suffix: string; extension: string; mode?: "visual" | "editable" }> = {
+  pdf: { source: "document.pdf", suffix: "", extension: ".pdf" },
+  docx_visual: { source: "document-visual.docx", suffix: " (visual)", extension: ".docx", mode: "visual" },
+  docx_editable: { source: "document-editable.docx", suffix: " (editable)", extension: ".docx", mode: "editable" },
+  typst: { source: "document.typ", suffix: "", extension: ".typ" },
+  spec: { source: "document.json", suffix: " (spec)", extension: ".json" },
+};
+// A portable file name from the title: no separators, reserved characters,
+// trailing dots or Windows device names, and never empty.
+export function fileStem(title: string): string {
+  const cleaned = Array.from(title.normalize("NFC").replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").replace(/^[. ]+|[. ]+$/g, "")).slice(0, 80).join("").trim();
+  return !cleaned || /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(cleaned) ? "Document" : cleaned;
 }
 // Normalized mean absolute RGB error, composited on white. Dimensions must match.
 export function comparePng(a: Buffer, b: Buffer): { mean: number; foreground: number } | null {

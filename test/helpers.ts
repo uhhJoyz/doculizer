@@ -6,5 +6,7 @@ import { documentSchema } from "../src/model.js";
 
 export const sample = () => documentSchema.parse({ title: "Project brief", blocks: [{ type: "paragraph", text: "Hello, café 世界 👋" }] });
 export async function testConfig(extra: Partial<Config> = {}): Promise<Config> {
-  return { ...config({ ALLOW_ANONYMOUS_LOCAL: "true", TYPST_BIN: process.env.TYPST_BIN, WORDCRAFT_BIN: process.env.WORDCRAFT_BIN }), dataDir: await mkdtemp(join(tmpdir(), "doculizer-test-")), downloadSecret: "test-signing-secret-32-characters-long", ...extra };
+  // Saved deliverables land inside the temporary data directory, created on first save.
+  const dataDir = await mkdtemp(join(tmpdir(), "doculizer-test-"));
+  return { ...config({ TYPST_BIN: process.env.TYPST_BIN, WORDCRAFT_BIN: process.env.WORDCRAFT_BIN }), dataDir, outputDir: join(dataDir, "Saved"), ...extra };
 }

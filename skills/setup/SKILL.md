@@ -5,8 +5,8 @@ description: Set up or change Doculizer's persistent image-source, brightness, b
 
 ## Open the saved-defaults form
 
-1. Call `get_preferences`. Explain that choices are saved on this Doculizer server and persist across new conversations, reopening ChatGPT Desktop, and server restarts. This is one trusted owner's server-wide storage, not separate settings for each ChatGPT account.
-2. If `status: "error"`, report the read failure and stop setup. It is **not** an unconfigured account. Do not fabricate defaults, reset, delete or attempt to overwrite unreadable data; ask the operator to repair or move the invalid file deliberately.
+1. Call `get_preferences`. Explain that choices are saved on this computer and persist across new conversations and reopening ChatGPT Desktop.
+2. If `status: "error"`, report the read failure and stop setup. It is **not** an unconfigured account. Do not fabricate defaults, reset, delete or attempt to overwrite unreadable data; ask the user to repair or move the file named in the error deliberately.
 3. Call `show_onboarding` to launch the four-question form. If the host supports UI, present the actual colored swatches in that form, not emoji or a prose-only substitute. Existing selections are restored and editable; do not reset them or save merely because setup reopened. Ask the user to choose and press **Save**. Rendering and reading do not save anything.
 
 ## The four decisions

@@ -133,7 +133,7 @@ class JsonFileStore<T> {
       return this.schema.parse(JSON.parse(await readFile(this.path, "utf8")));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw new ToolError(`Cannot read saved ${this.label} at ${this.path}. The file is invalid, unsupported, or unreadable; it was left unchanged. Ask the operator to repair or move it before saving.`, { cause: error });
+      throw new ToolError(`Cannot read saved ${this.label} at ${this.path}. The file is invalid, unsupported, or unreadable; it was left unchanged. Repair or move that file before saving again.`, { cause: error });
     }
   }
   // Derive the next state from the current one inside the write queue.
@@ -156,12 +156,15 @@ class JsonFileStore<T> {
         await file.sync();
       } finally { await file.close(); }
       await rename(temp, this.path);
-      const directory = await open(this.dataDir, "r");
-      try { await directory.sync(); }
-      finally { await directory.close(); }
+      // Make the rename durable. Windows cannot open a directory as a file.
+      if (process.platform !== "win32") {
+        const directory = await open(this.dataDir, "r");
+        try { await directory.sync(); }
+        finally { await directory.close(); }
+      }
       return value;
     } catch (error) {
-      throw new ToolError(`Could not save ${this.label} at ${this.path}. Check the saved values before retrying and ask the operator to inspect storage.`, { cause: error });
+      throw new ToolError(`Could not save ${this.label} at ${this.path}. Check that the folder is writable, then retry with the same values.`, { cause: error });
     } finally { await rm(temp, { force: true }).catch(() => undefined); }
   }
 }
@@ -181,7 +184,7 @@ export class ColorTermsStore extends JsonFileStore<ColorVocabulary> {
     const entry = colorTermSchema.parse(input);
     const saved = await this.update((current) => {
       const terms = [...(current?.terms ?? []).filter((t) => t.term !== entry.term), entry];
-      if (terms.length > MAX_COLOR_TERMS) throw new ToolError(`The color vocabulary is full (${MAX_COLOR_TERMS} terms); nothing was recorded. Ask the operator to prune ${this.path}.`);
+      if (terms.length > MAX_COLOR_TERMS) throw new ToolError(`The color vocabulary is full (${MAX_COLOR_TERMS} terms); nothing was recorded. Remove unused terms from ${this.path} to make room.`);
       return { version: 1, terms };
     });
     return saved.terms;

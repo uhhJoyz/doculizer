@@ -6,3 +6,5 @@ output/
 *.log
 .DS_Store
 .tools/
+build/
+.cache/

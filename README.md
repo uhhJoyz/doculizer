@@ -1,8 +1,8 @@
 # Doculizer
 
-A **ChatGPT Desktop plugin**: save your document defaults, design with **Typst**, and deliver PDF, **Word using `wordcraft-cli`**, or both.
+A self-contained **ChatGPT Desktop plugin**: save your document defaults, design with **Typst**, and save PDF, **Word using `wordcraft-cli`**, or both to your computer.
 
-This uses the current **Plugins + MCP Apps** integration, not the retired `ai-plugin.json` protocol. The existing **Streamable HTTP MCP server is retained**; it has not been converted to stdio or a bundled Desktop-local runtime. The CLIs run on the operator's server, not inside ChatGPT. Desktop must be able to reach that server and its signed file URLs.
+Everything runs locally. The package bundles its MCP server, a Node.js runtime, Typst, the WordCraft CLI and the Noto Sans fonts; ChatGPT Desktop starts the server over stdio (a *Desktop only* plugin). There is no hosted service, sign-in, download link or OpenAI API key. Nothing is installed globally on the user's computer.
 
 ## What works
 
@@ -12,9 +12,9 @@ This uses the current **Plugins + MCP Apps** integration, not the retired `ai-pl
 - A learned color vocabulary: whenever the user's meaning for a color word ("bright", "muted", "earthy"…) differs from ChatGPT's, the term, its meaning and matching hex examples are recorded and applied in later conversations.
 - Configurable font, size, line spacing, page size/orientation, margins, headers, footers and page numbers.
 - Rich-text paragraphs, three heading levels, lists, tables, callouts, quotes, dividers and page breaks.
-- Typst PDF, downloadable `.typ` source and JSON specification; an inline MCP Apps page-preview card.
+- Typst PDF, `.typ` source and JSON specification; an inline MCP Apps page-preview card.
 - Immutable designs, revisions by re-rendering a modified specification, and export of the **existing** design without rewriting its content.
-- Signed download links, expiring documents, bounded rendering, and optional OAuth authentication for a private deployment.
+- Final files saved to `Documents/Doculizer` (or a folder the user names), never overwriting existing files; bounded rendering and expiring internal design storage.
 
 ### The fidelity tradeoff
 
@@ -25,11 +25,11 @@ This uses the current **Plugins + MCP Apps** integration, not the retired `ai-pl
 
 **There is no claim of lossless arbitrary Typst-to-editable-Word conversion.** Visual mode sacrifices text editing, searching, clickable links and text accessibility to preserve appearance. Images default to 144 DPI; the PDF remains the authoritative, selectable-text design. Verification uses WordCraft's renderer, **not Microsoft Word**. Review in the recipient's Word client before sharing.
 
-In both modes the final `.docx` is written by `wordcraft-cli convert`, using WordCraft's native JSON document model. No Pandoc or substitute DOCX writer is used. Saved Word/Both output is standing permission to export, but **does not choose editability**: ChatGPT must explain/resolve that tradeoff before export. Word-only delivery returns DOCX only; the PDF still exists as an internal pipeline input. Both returns PDF and DOCX. An explicit one-document request wins without changing saved choices.
+In both modes the final `.docx` is written by `wordcraft-cli convert`, using WordCraft's native JSON document model. No Pandoc or substitute DOCX writer is used. Saved Word/Both output is standing permission to export, but **does not choose editability**: ChatGPT must explain/resolve that tradeoff before export. Word-only delivery saves the DOCX only; the PDF still exists as an internal pipeline input. Both saves PDF and DOCX. An explicit one-document request wins without changing saved choices.
 
 ## Setup and saved defaults
 
-The supported setup entrypoint is `extensions.com.openai.onboardingSkill: "./skills/setup/SKILL.md"` in [`plugin.json`](plugin.json). Installing the **package** makes its onboarding skill available through the host's **Run setup** flow; automatic launch after installation is not guaranteed by the protocol. Adding only a bare MCP connection does not install this entrypoint. You can also ask “Set up Doculizer” or “Change my saved Doculizer defaults” at any time. Setup reads existing values and opens `show_onboarding`; reopening does not reset or save them.
+The setup entrypoint is `extensions.com.openai.onboardingSkill: "./skills/setup/SKILL.md"` in [`plugin.json`](plugin.json). Installing the plugin makes it available through the host's **Run setup** flow; automatic launch after installation is not guaranteed. You can also ask “Set up Doculizer” or “Change my saved Doculizer defaults” at any time. Setup reads existing values and opens `show_onboarding`; reopening does not reset or save them.
 
 The form asks four questions:
 
@@ -40,128 +40,96 @@ The form asks four questions:
 | Would you like a black or white background on your documents? | Black / White / Custom: you tell me (conditional color/description field) |
 | Do you want to save your results as... | PDF / Word / Both |
 
-Brightness uses **three horizontally compared vertical stacks** of six color boxes: red, amber, green, cyan, blue and violet. Each horizontal row keeps the same hue, comparing high saturation/medium lightness (Vivid), high saturation/high lightness (Bright), and low saturation/high lightness (Soft). The form uses real colors, native radios and visible keyboard focus/selection, supports light/dark mode, and retains the comparison at narrow widths. If host UI is available, use these actual swatches rather than replacing them with prose or emoji. A host without UI can use `get_preferences` / `save_preferences` conversationally; it must collect all explicit choices and confirm the complete values before saving.
+Brightness uses **three horizontally compared vertical stacks** of six color boxes: red, amber, green, cyan, blue and violet. Each horizontal row keeps the same hue, comparing high saturation/medium lightness (Vivid), high saturation/high lightness (Bright), and low saturation/high lightness (Soft). The form uses real colors, native radios and visible keyboard focus/selection, supports light/dark mode, and retains the comparison at narrow widths. A host without UI can use `get_preferences` / `save_preferences` conversationally; it must collect all explicit choices and confirm the complete values before saving.
 
-**Image sourcing is a stored preference only. Image search, generation and embedding are not implemented.** No source choice adds image APIs or places images in documents. Custom backgrounds are saved as trimmed, literal design data: the model resolves them to a concrete, legible seven-role palette or asks clarification. The server does not execute the description or silently turn an unresolved custom background white.
+**Image sourcing is a stored preference only. Image search, generation and embedding are not implemented.** Custom backgrounds are saved as trimmed, literal design data: the model resolves them to a concrete, legible seven-role palette or asks clarification. The server does not execute the description or silently turn an unresolved custom background white.
 
-Only explicit **Save** (or confirmed `save_preferences`) changes `DATA_DIR/preferences.json`. The versioned file is atomically replaced with private permissions and is separate from expiring document jobs. Set `DATA_DIR` to a stable writable directory/volume outside disposable package/install caches; keep it unchanged across restarts. Values survive form close/reopen, new conversations, Desktop reopen, document cleanup and server restart **as long as that directory is retained**. No browser localStorage or conversation memory is the durable source.
+Only explicit **Save** (or confirmed `save_preferences`) changes `preferences.json` in the data folder (see [Files and folders](#files-and-folders)). The versioned file is atomically replaced with private permissions and is separate from expiring designs. It lives outside the plugin install, so it survives form close/reopen, new conversations, Desktop restarts and plugin updates. Missing file means unconfigured; an invalid or unreadable file reports `status: "error"` and is never overwritten — repair or move it before saving again.
 
-Color words mean different things to different people: one user's "bright" is pastel, another's is middling saturation at about 75% lightness. Whenever ChatGPT's interpretation of a color word doesn't match the user's (a correction, or a clarification that differs from its assumption), the document workflow calls `record_color_term` without a confirmation step and tells the user what it recorded. Terms are case-insensitive and the newest meaning replaces the old one. They live in `DATA_DIR/color-terms.json` (at most 200 terms; same atomic private writes, shared-owner scope and never-overwrite-invalid-data rules), are returned as `color_terms` by `get_design_options`, and take precedence over ChatGPT's own reading of those words; explicit hex values and named palettes still win. Recording a term never creates or changes `preferences.json`. To remove terms, the operator edits that file.
+Color words mean different things to different people: one user's "bright" is pastel, another's is middling saturation at about 75% lightness. Whenever ChatGPT's interpretation of a color word doesn't match the user's (a correction, or a clarification that differs from its assumption), the document workflow calls `record_color_term` without a confirmation step and tells the user what it recorded. Terms are case-insensitive and the newest meaning replaces the old one. They live in `color-terms.json` next to `preferences.json` (at most 200 terms; same atomic private writes and never-overwrite-invalid-data rules), are returned as `color_terms` by `get_design_options`, and take precedence over ChatGPT's own reading of those words; explicit hex values and named palettes still win. Recording a term never creates or changes `preferences.json`. To remove terms, edit that file.
 
-Storage belongs to **one trusted owner/server, not each ChatGPT account**. All authorized operators sharing this server share preferences. Run one process per data directory. Missing file means unconfigured; invalid/unreadable/unsupported data reports `status: "error"` and is not overwritten. Back up and deliberately repair or move such a file as operator before reconfiguring; setup never blindly resets it. To reconfigure valid defaults, reopen setup, edit and Save. A new conversation reads the file again; if unconfigured, ChatGPT offers setup before continuing, and may retain original ocean/PDF behavior if you decline.
+## Build the plugin
 
-## Run locally
-
-Requires Node.js 22.9+, macOS or Linux, Typst and WordCraft CLI. Tested here with **Typst 0.15.1** and **WordCraft CLI 0.13.2**.
+Requires Node.js 22.9+ and network access to GitHub, nodejs.org and raw.githubusercontent.com.
 
 ```sh
 npm ci
-npm run install:tools
-cp .env.example .env
+npm run package -- win32-x64     # or win32-arm64, linux-x64, linux-arm64, darwin-arm64, darwin-x64
 ```
 
-The installer pins official release versions, checks their GitHub SHA-256 asset digests, and installs inside `.tools/` only. It does not change global binaries. Then set these values in `.env`:
-
-```dotenv
-TYPST_BIN=./.tools/typst
-WORDCRAFT_BIN=./.tools/wordcraft-cli
-```
-
-Install **Noto Sans** (the default text font) and **DejaVu Sans Mono** (code spans) on the host. Linux: `apt-get install fonts-noto-core fonts-dejavu-core`. On macOS, install those families through Font Book, or choose an already installed font such as Arial in the document specification. `get_design_options` reports available fonts; a missing document font is rejected rather than silently substituted.
-
-```sh
-npm run dev
-```
-
-This starts `http://localhost:3000/mcp`. The example configuration explicitly permits anonymous **loopback-only** development. Anonymous public deployment is refused.
-
-### Try the complete pipeline
-
-```sh
-npm run demo
-```
-
-Creates a two-page proposal, visual and editable Word exports, and verification results under [`output/`](output/):
+This writes `build/doculizer-<target>/`, the complete plugin folder (about 230 MB for Windows x64):
 
 ```text
-document.pdf
-document.typ
-document.json
-document-visual.docx
-document-editable.docx
-verification.json
+plugin.json  mcp.json  skills/
+server/index.mjs          bundled MCP server (one file, no node_modules)
+runtime/node[.exe]        Node.js 26.15.1
+tools/typst[.exe]         Typst 0.15.1
+tools/wordcraft-cli[.exe] WordCraft CLI 0.13.2
+tools/vcruntime140.dll    Windows only: Visual C++ runtime that Typst's MSVC build needs
+fonts/                    Noto Sans (OFL)
+notices/                  upstream licenses, including every bundled npm package
 ```
 
-Use another specification with `npm run demo -- path/to/spec.json`. See [`examples/proposal.json`](examples/proposal.json).
+Windows does not ship `vcruntime140.dll`, and without it `typst.exe` exits with `STATUS_DLL_NOT_FOUND` (0xC0000135). The packager deploys Microsoft's signed copy app-locally, taken unmodified from Python 3.14.11's Windows embeddable package. It is Microsoft Distributable Code; `notices/vcruntime/` records its origin and the redistribution terms it carries. Check those terms before distributing the Windows package publicly.
 
-## Install and connect in ChatGPT Desktop
+Every download is verified by SHA-256 before use: Node against nodejs.org's published `SHASUMS256.txt`, Typst and WordCraft against GitHub's release asset digests, and the fonts and Python package against hashes pinned in [`scripts/package.ts`](scripts/package.ts). Verified archives are cached in `.cache/downloads/`. Set `GITHUB_TOKEN` if GitHub API rate limits are hit. When the target matches the build machine, the bundled Typst and WordCraft are run once to prove they work.
 
-Use the current ChatGPT **Desktop** plugin installation/distribution or local-marketplace flow available to your account/workspace. Install this package (`plugin.json`, `mcp.json`, and both `skills/setup` and `skills/document-design`); it still needs a running HTTP server. Run the host's setup action after installation. It invokes the onboarding skill in the installation conversation or a new thread, depending on the host. Verify this in Desktop rather than assuming that copying a folder installs a plugin.
+The generated `mcp.json` launches the bundled runtime:
 
-The checked-in `http://localhost:3000/mcp` URLs are development placeholders, and the package's connection metadata declares OAuth. `.env.example` permits anonymous loopback **server testing only**; it does not provision a Desktop connection or guarantee that a particular Desktop host permits local HTTP/downloads. Match the connection authentication to your deployment. For a reachable authenticated HTTP deployment, follow the HTTPS/OAuth steps below. This is not a mandatory stdio migration, and Desktop support does not itself require a public deployment.
-
-### 1. Deploy the server behind HTTPS
-
-For a non-loopback connection, use a reachable HTTPS `/mcp` endpoint. A tunnel can work for development, but **also make the signed `/files/…` URLs reachable by Desktop**. Set `PUBLIC_BASE_URL` to the reachable origin, without `/mcp` or a trailing path. Restart after changing it. Do not use localhost URLs for a remote host that cannot reach them.
-
-Use an HTTPS reverse proxy with a private backend:
-
-```dotenv
-HOST=0.0.0.0
-PUBLIC_BASE_URL=https://documents.your-domain.example
-DOWNLOAD_SECRET=<at least 32 random characters; keep stable across restarts>
-ALLOW_ANONYMOUS_LOCAL=false
+```json
+{ "type": "stdio", "command": "${PLUGIN_ROOT}/runtime/node.exe", "args": ["${PLUGIN_ROOT}/server/index.mjs"], "cwd": "${PLUGIN_ROOT}" }
 ```
 
-Only expose the backend through that proxy; TLS terminates there. Do not log query strings on `/files` routes, because they contain temporary download capabilities.
-
-### 2. Configure OAuth with an established provider
-
-For the authenticated ChatGPT HTTP connection, use OAuth, not `MCP_API_KEY`. Doculizer is an OAuth **resource server**, not an authorization server: login, consent, PKCE, client registration and refresh tokens belong to your provider (for example Auth0 or Keycloak). Do not ask the user to paste secrets into chat.
-
-Provider requirements:
-
-1. Publish OAuth/OIDC discovery metadata and support authorization code flow with **S256 PKCE**.
-2. Configure an API resource/audience of **`https://documents.your-domain.example/mcp`**, matching `PUBLIC_BASE_URL/mcp` exactly. Honor MCP's OAuth `resource` parameter.
-3. Expose a scope such as `documents:write`. Issue **RS256 or ES256 JWT access tokens**, with `iss`, `aud`, `sub`, `iat`, `exp` and the space-separated `scope` claim. Opaque access tokens are not supported in this version.
-4. Support DCR, CIMD, or a pre-registered OAuth client. For a pre-registered client, supply its ID/secret in ChatGPT's connection form, not this repo. Allowlist the **exact redirect URI shown by ChatGPT**; don't guess it or use a wildcard.
-5. Restrict your provider's login/application policy to the intended operator(s).
-
-Set in your server environment:
-
-```dotenv
-OAUTH_ISSUER=https://your-provider.example/
-OAUTH_JWKS_URL=https://your-provider.example/.well-known/jwks.json
-OAUTH_REQUIRED_SCOPE=documents:write
-OAUTH_ALLOWED_SUBJECTS=your-exact-provider-user-subject
-MCP_API_KEY=
-```
-
-`OAUTH_ALLOWED_SUBJECTS` is a comma-separated allowlist and is required. The JWT issuer must match the provider's canonical issuer URL, including its trailing slash if present. Use your provider's actual JWKS endpoint (Keycloak, for example, uses a different path). Tokens are checked for signature, issuer, audience, expiry, scope and subject on every request. Discovery is served at `/.well-known/oauth-protected-resource/mcp` and advertised in authentication challenges.
-
-This is a **private single-owner / trusted-operator deployment**, not a multi-tenant SaaS. Operators share storage quotas; document access additionally requires its unguessable `document_key`. Do not enable arbitrary public signups without adding account-scoped storage, quotas and authorization.
-
-### 3. Register the HTTP connection for Desktop
-
-1. Use the ChatGPT plugin/connection registration surface available to your Desktop account (the [Plugins page](https://chatgpt.com/plugins) may be part of that flow). Availability and labels depend on host version/workspace policy.
-2. Enter `https://documents.your-domain.example/mcp`, choose OAuth, and complete the provider/client setup.
-3. Authorize your account, then package/install the skills as below to enable install-time onboarding.
-4. In Desktop, complete setup and Save, reopen setup to check restoration, then start a new chat: “Design a two-page community proposal using the forest palette.” The explicit forest palette overrides saved colors without saving it.
-5. Check delivery follows saved PDF/Word/Both; for Word, answer the editability/appearance question. Follow with “For this document only, give me an editable Word version.”
-
-The server's tool descriptions and initialization instructions carry the workflow even when only the custom MCP connection is installed. The server is ready for this connection, but this repo cannot provision your public host, identity provider or ChatGPT account connection for you.
-
-### 4. Package setup and document workflows with the connection
-
-The root [`plugin.json`](plugin.json), [`mcp.json`](mcp.json), [`skills/setup/SKILL.md`](skills/setup/SKILL.md), and [`skills/document-design/SKILL.md`](skills/document-design/SKILL.md) form a portable Agent Plugins package. The checked-in localhost URLs are **development defaults**, not a provisioned Desktop installation.
-
-After deployment and connection registration:
+Then smoke-test the built folder with its own runtime. This launches the server exactly as `mcp.json` describes and designs, exports, previews and saves a real two-page document in temporary folders:
 
 ```sh
-npm run configure-plugin -- https://documents.your-domain.example/mcp plugin_asdk_app_YOUR_TECHNICAL_ID
+build/doculizer-linux-x64/runtime/node build/smoke.mjs build/doculizer-linux-x64
 ```
 
-This updates `mcp.json` and **both** skill dependencies, and writes the registered connection mapping to `.app.json`. Find the technical `plugin_asdk_app_…` ID in the ChatGPT connection URL. Credentials are never put in the package. Use OpenAI's supported plugin distribution/local-marketplace flow to install the connection plus skills in **Desktop**, then verify the setup hook actually runs. The HTTP transport and download routes are unchanged. Other HTTP MCP hosts may still connect, but Desktop is the onboarding acceptance target here.
+```powershell
+.\doculizer-win32-x64\runtime\node.exe .\smoke.mjs "$PWD\doculizer-win32-x64"
+```
+
+## Install in ChatGPT Desktop
+
+Desktop installs local plugins from a marketplace file. For a personal install, copy the built folder to `~/.codex/plugins/doculizer` and list it in `~/.agents/plugins/marketplace.json`. On Windows (PowerShell, from the folder containing `doculizer-win32-x64`):
+
+```powershell
+$dst = "$HOME\.codex\plugins\doculizer"
+New-Item -ItemType Directory -Force $dst, "$HOME\.agents\plugins" | Out-Null
+robocopy .\doculizer-win32-x64 $dst /MIR /NFL /NDL /NJH /NJS
+[IO.File]::WriteAllText("$HOME\.agents\plugins\marketplace.json", @'
+{
+  "name": "local-dev",
+  "interface": { "displayName": "Local dev" },
+  "plugins": [
+    {
+      "name": "doculizer",
+      "source": { "source": "local", "path": "./.codex/plugins/doculizer" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}
+'@)
+```
+
+That replaces an existing personal `marketplace.json`; merge the entry by hand if you already have one. On macOS/Linux use `cp -R build/doculizer-<target> ~/.codex/plugins/doculizer` and the same JSON. Restart ChatGPT Desktop, open the Plugins Directory, choose **Local dev**, install Doculizer, then run its setup. Desktop copies the plugin into `~/.codex/plugins/cache/…`; after rebuilding, recopy the folder and restart Desktop. The plugin is usable only in threads that run locally.
+
+Publishing a plugin with a local MCP server to OpenAI's public directory is limited to partners OpenAI has approved ([desktop-only plugins](https://developers.openai.com/plugins/deploy/desktop-only)). Local marketplace installs and workspace publishing do not need that approval.
+
+## Files and folders
+
+| What | Where | Override |
+| --- | --- | --- |
+| Saved files | `~/Documents/Doculizer`, or an absolute folder the user names | `DOCULIZER_OUTPUT_DIR` |
+| Preferences, color terms, internal designs | Windows `%LOCALAPPDATA%\Doculizer`; macOS `~/Library/Application Support/Doculizer`; Linux `$XDG_DATA_HOME/doculizer` (default `~/.local/share/doculizer`) | `DATA_DIR` |
+| Typst / WordCraft | Bundled `tools/`, else `typst` / `wordcraft-cli` on `PATH` | `TYPST_BIN`, `WORDCRAFT_BIN` |
+| Fonts | Bundled `fonts/` plus the user's installed fonts | — |
+
+Saved files use the document title as a portable file name (`Title.pdf`, `Title (visual).docx`, `Title (editable).docx`) and get a numbered suffix instead of overwriting. If Windows redirects Documents (for example to OneDrive), name the folder explicitly or set `DOCULIZER_OUTPUT_DIR`.
+
+Internal designs (PDF, page images, exports) are kept for 7 days for revisions and exports, then removed; saved files and preferences are never removed. Defaults: 20 pages, 300 blocks, 180,000 serialized characters, two concurrent render jobs, 60-second timeout per CLI invocation and 100 stored designs. Override with `DOCUMENT_TTL_HOURS`, `MAX_PAGES`, `MAX_DOCUMENTS`, `RENDER_DPI`, `MAX_CONCURRENT_JOBS` and `PROCESS_TIMEOUT_MS`. Documents are never uploaded anywhere; WordCraft's preferences/logging are disabled for rendering subprocesses.
 
 ## Tools
 
@@ -172,10 +140,11 @@ This updates `mcp.json` and **both** skill dependencies, and writes the register
 | `save_preferences` | Save all four versioned choices only after explicit user Save/confirmation |
 | `record_color_term` | Record what a color word means to the user whenever it differed from the agent's interpretation |
 | `get_design_options` | Saved defaults/output, recorded color terms, shared swatches, resolved default palette, fonts, blocks and export tradeoffs |
-| `design_document` | Render a validated specification with Typst; return PDF/previews and `document_key` |
-| `get_document` | Retrieve specification and refresh signed download links |
-| `show_document` | Render an MCP Apps preview card with all pages and available downloads |
+| `design_document` | Render a validated specification with Typst; return a page preview and `document_key` |
+| `get_document` | Retrieve a design's specification, exports and saveable files |
 | `export_docx` | Use WordCraft to export an existing design as `visual` or `editable` |
+| `save_files` | Copy the final PDF/DOCX (and optionally `.typ`/spec) to the user's folder; returns absolute paths |
+| `show_document` | Render an MCP Apps preview card with every page |
 
 Omit `palette` to use saved brightness/background defaults (ocean if unconfigured). Custom background descriptions must first be resolved to a full concrete palette. An explicit built-in name or all seven roles overrides saved colors, without changing the saved file:
 
@@ -187,51 +156,36 @@ Omit `palette` to use saved brightness/background defaults (ocean if unconfigure
 }
 ```
 
-ChatGPT writes the content and chooses a structured layout. The server does not make additional LLM calls or need an OpenAI API key. It generates safe Typst code from the specification; arbitrary uploaded Typst programs, imported Word files, images, equations, columns and freeform page positioning are not exposed in this version.
+ChatGPT writes the content and chooses a structured layout. The server makes no LLM calls. It generates safe Typst code from the specification; arbitrary uploaded Typst programs, imported Word files, images, equations, columns and freeform page positioning are not exposed in this version. Preview images reach the card through the tool result's `_meta`, which is hidden from the model.
 
-## Deployment and operations
-
-```sh
-npm run build
-npm start
-```
-
-Or build the included container (fonts and both pinned CLIs included):
+## Development
 
 ```sh
-docker build -t doculizer .
-docker run --env-file .env -p 127.0.0.1:3000:3000 \
-  -e HOST=0.0.0.0 -v doculizer-data:/app/data doculizer
+npm run check                     # type-check
+npm test                          # unit and MCP tests
+npm run package -- linux-x64      # bundled tools for the integration tests
+TYPST_BIN=build/doculizer-linux-x64/tools/typst WORDCRAFT_BIN=build/doculizer-linux-x64/tools/wordcraft-cli npm run test:integration
+npm run demo                      # writes a sample proposal and both Word exports to output/
+npx @modelcontextprotocol/inspector npx tsx src/index.ts   # interactive tool testing
 ```
 
-Use deployment settings in `.env`, not the localhost defaults. When running the container, **remove local `TYPST_BIN` / `WORDCRAFT_BIN` values from `.env`** so the image's `/app/.tools/…` settings apply. `DATA_DIR` must point to the mounted writable directory. The container runs as the unprivileged `node` user. The Dockerfile is supplied but was not locally built (no running Docker daemon).
+The regular suite covers schema validation, local configuration and bundled-tool discovery, preference and color-term persistence/errors/private writes, swatch invariants, setup bridge/save behavior, legible default palettes, explicit overrides, text escaping, UTF-8 run lengths, document capabilities, safe file names and non-overwriting saves, MCP tool calls and both widgets. The integration suite generates real PDFs/DOCX, inspects OOXML, verifies multipage/landscape and saved dark-palette exports, exercises renderer failures, and drives the real stdio server. CI runs both on Ubuntu, using the packaged Linux tools.
 
-Defaults: 20 pages, 300 blocks, 180,000 serialized characters, 512 KiB request body, two concurrent render jobs, 60-second timeout **per CLI invocation**, 100 stored documents and 24-hour retention. Downloads expire within one hour; `get_document` refreshes links until document expiry. Retention cleanup runs at startup and every 15 minutes. Configure these limits in [`.env.example`](.env.example).
+For visual exports, every page must have the same raster dimensions, ≤1% normalized mean RGB error overall and ≤6% on the union of foreground pixels. The foreground check avoids approving mostly-white pages with missing text. Those thresholds check WordCraft rendering only, not all Word implementations.
 
-The data directory holds plaintext document content/generated artifacts inside owner-only job directories, plus durable owner-only `preferences.json` and `color-terms.json` at its root. Retention cleanup deletes document jobs, not saved defaults or color terms; protect the host/volume and backup policy accordingly. Documents are never uploaded to a third-party converter by this service. WordCraft's preferences/logging are disabled for rendering subprocesses. Limit network access and memory/CPU at the container/proxy level for public deployments. Run one server instance per data directory; locks and quotas are process-local, not a multi-process or per-account boundary.
+See [`test/chatgpt-evaluation.md`](test/chatgpt-evaluation.md) for **Desktop** install/setup/persistence/accessibility and document acceptance prompts. Automated tests do **not** establish real Desktop installation or UI acceptance.
 
-For another MCP client that supports fixed bearer tokens, `MCP_API_KEY` can replace OAuth. This is not the packaged ChatGPT OAuth setup. Use a random value of at least 32 characters and never put it in tool arguments, download links, source control or plugin manifests.
+### Not yet verified in ChatGPT Desktop
 
-## Verification
-
-```sh
-npm run check
-npm test
-TYPST_BIN=./.tools/typst WORDCRAFT_BIN=./.tools/wordcraft-cli npm run test:integration
-npm run build
-```
-
-The regular suite tests schema validation, preference persistence/errors/private writes, swatch invariants, setup bridge/save behavior, legible default palettes, explicit overrides, text escaping, UTF-8 run lengths, capability URLs, expiry, auth, resource discovery, real MCP HTTP handshake/tool calls and the preview bridge. CLI integration tests additionally generate actual PDFs/DOCX, inspect OOXML, verify multipage/landscape and saved dark-palette exports, and exercise renderer failures. CLI tests are intentionally skipped in `npm test`; run the integration command explicitly. CI runs both on Ubuntu. `npm run build` writes `dist/`; it is not required for no-output type checking.
-
-For visual exports, every page must have the same raster dimensions, ≤1% normalized mean RGB error overall and ≤6% on the union of foreground pixels. The foreground check avoids approving mostly-white pages with missing text. Those thresholds check WordCraft rendering only, not all Word implementations. The demo writes its actual measured error to `output/verification.json`.
-
-See [`test/chatgpt-evaluation.md`](test/chatgpt-evaluation.md) for **Desktop** install/setup/persistence/accessibility and document acceptance prompts. Automated tests do **not** establish real Desktop installation/UI acceptance. Desktop setup, host file reachability, live OAuth and Microsoft Word rendering still require testing in your own accounts/apps; no such acceptance run is claimed here.
+- That Desktop expands `${PLUGIN_ROOT}` in `mcp.json`'s `command` (OpenAI's example only shows it in `args`/`cwd`).
+- That MCP Apps UI (setup swatch form, preview card) renders for a local stdio server, and that the card accepts `data:` images.
+- The skill dependency format for a bundled stdio server (`agents/openai.yaml` names the server without a URL).
+- macOS builds: Gatekeeper may quarantine the bundled binaries when copied from another machine.
 
 ## References
 
-- [OpenAI: build an MCP server](https://developers.openai.com/plugins/build/mcp-server)
-- [Connect and test in ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt)
-- [OpenAI: OAuth and client limitations](https://developers.openai.com/plugins/build/auth)
 - [Package a plugin](https://developers.openai.com/plugins/build/plugins)
+- [Desktop-only plugins (local MCP servers)](https://developers.openai.com/plugins/deploy/desktop-only)
+- [Connect and test in ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt)
 - [WordCraft CLI and native document model](https://github.com/storytold/wordcraft)
 - [Typst](https://github.com/typst/typst)

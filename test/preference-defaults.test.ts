@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { colorContrast, documentInputSchema, documentSchema, paletteSchema, tableHeaderText, type DocumentSpec } from "../src/model.js";
 import { defaultPalette } from "../src/preference-defaults.js";
 import { BRIGHTNESS_CHOICES, type Preferences } from "../src/preferences.js";
@@ -104,31 +104,14 @@ test("both renderers keep dark defaults readable, including table headers; named
   assert.equal(tableHeaderText("#163B50"), "#FFFFFF");
 });
 
-test("plugin registers supported setup hook and both skills keep HTTP dependencies", async () => {
+test("plugin registers the setup hook and both skills depend on the bundled local server", async () => {
   const manifest = JSON.parse(await readFile("plugin.json", "utf8"));
   assert.equal(manifest.extensions["com.openai"].onboardingSkill, "./skills/setup/SKILL.md");
-  const setup = await readFile("skills/setup/SKILL.md", "utf8");
-  assert.match(setup, /name: setup/);
-  const connection = JSON.parse(await readFile("mcp.json", "utf8")).mcpServers.doculizer;
+  assert.equal(manifest.extensions["com.openai"].apps, undefined, "no registered remote connection");
+  assert.match(await readFile("skills/setup/SKILL.md", "utf8"), /name: setup/);
   for (const skill of ["setup", "document-design"]) {
     const metadata = await readFile(`skills/${skill}/agents/openai.yaml`, "utf8");
-    assert.match(metadata, /transport: "streamable_http"/);
-    assert.ok(metadata.includes(`url: ${JSON.stringify(connection.url)}`));
+    assert.match(metadata, /value: "doculizer"/);
+    assert.doesNotMatch(metadata, /url:|streamable_http/);
   }
-});
-
-test("connection configurator updates both skill dependencies and preserves the setup install hook", async () => {
-  const cfg = await testConfig();
-  try {
-    for (const path of ["plugin.json", "mcp.json", "skills/setup/agents/openai.yaml", "skills/document-design/agents/openai.yaml"]) {
-      await mkdir(join(cfg.dataDir, path, ".."), { recursive: true });
-      await copyFile(path, join(cfg.dataDir, path));
-    }
-    const endpoint = "https://docs.example/mcp";
-    await run(process.execPath, [resolve("node_modules/tsx/dist/cli.mjs"), resolve("scripts/configure-plugin.ts"), endpoint, "plugin_asdk_app_test"], cfg.dataDir);
-    const manifest = JSON.parse(await readFile(join(cfg.dataDir, "plugin.json"), "utf8"));
-    assert.equal(manifest.extensions["com.openai"].onboardingSkill, "./skills/setup/SKILL.md");
-    assert.equal(JSON.parse(await readFile(join(cfg.dataDir, "mcp.json"), "utf8")).mcpServers.doculizer.url, endpoint);
-    for (const skill of ["setup", "document-design"]) assert.ok((await readFile(join(cfg.dataDir, `skills/${skill}/agents/openai.yaml`), "utf8")).includes(`url: "${endpoint}"`));
-  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
 });

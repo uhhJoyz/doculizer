@@ -5,6 +5,4 @@ dependencies:
   tools:
     - type: "mcp"
       value: "doculizer"
-      description: "Persistent preferences and visual setup form"
-      transport: "streamable_http"
-      url: "http://localhost:3000/mcp"
+      description: "Persistent preferences and visual setup form (bundled local server)"

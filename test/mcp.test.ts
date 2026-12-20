@@ -2,56 +2,61 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { request } from "node:http";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "../src/mcp.js";
-import { createApp } from "../src/http.js";
 import { DocumentService } from "../src/service.js";
 import { defaultPalette } from "../src/preference-defaults.js";
 import { sample, testConfig } from "./helpers.js";
 
-test("real streamable HTTP handshake, tools, schemas, UI resource, errors and access control", async () => {
-  const cfg = await testConfig({ apiKey: "test-key-32-characters-long-for-mcp" }), service = new DocumentService(cfg);
+async function connect(service: DocumentService) {
+  const server = createMcpServer(service), client = new Client({ name: "doculizer-tests", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport); await client.connect(clientTransport);
+  return { server, client, async close() { await client.close(); await server.close(); } };
+}
+
+test("MCP tools, schemas, preview resource, errors, saving and inline previews", async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
   await service.init();
   service.availableFonts = async () => ["Noto Sans", "Arial"];
-  const http = createApp(service).listen(0, "127.0.0.1");
-  await new Promise<void>((r) => http.once("listening", r));
-  const address = http.address(); if (!address || typeof address === "string") throw new Error();
-  const base = `http://127.0.0.1:${address.port}`;
-  const client = new Client({ name: "doculizer-tests", version: "1.0.0" });
+  const { client, close } = await connect(service);
   try {
-    const unauth = await fetch(`${base}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); assert.equal(unauth.status, 401);
-    const origin = await fetch(`${base}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${cfg.apiKey}`, Origin: "https://evil.example", "Content-Type": "application/json" }, body: "{}" }); assert.equal(origin.status, 403);
-    const hostStatus = await new Promise<number | undefined>((resolve, reject) => { const req = request(`${base}/healthz`, { headers: { Host: "evil.example" } }, (res) => { res.resume(); resolve(res.statusCode); }); req.on("error", reject); req.end(); }); assert.equal(hostStatus, 403);
-    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${cfg.apiKey}` } } }));
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "export_docx", "get_design_options", "get_document", "get_preferences", "record_color_term", "save_preferences", "show_document", "show_onboarding"]);
+    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "export_docx", "get_design_options", "get_document", "get_preferences", "record_color_term", "save_files", "save_preferences", "show_document", "show_onboarding"]);
     assert.equal(tools.tools.find((t) => t.name === "design_document")?.annotations?.readOnlyHint, false);
     assert.equal(tools.tools.find((t) => t.name === "export_docx")?.annotations?.idempotentHint, true);
+    const save = tools.tools.find((t) => t.name === "save_files")!;
+    assert.deepEqual(save.annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
+    assert.deepEqual(save.inputSchema.required?.sort(), ["document_key", "files"]);
+    assert.ok(tools.tools.every((t) => t._meta?.securitySchemes === undefined), "a local server declares no remote auth");
     const options = await client.callTool({ name: "get_design_options", arguments: {} });
     assert.ok((options.structuredContent as Record<string, unknown>)?.palettes);
     const invalid = await client.callTool({ name: "design_document", arguments: { document: { title: "Missing blocks" } } }); assert.equal(invalid.isError, true);
     const missing = await client.callTool({ name: "get_document", arguments: { document_key: `${"a".repeat(32)}.${"b".repeat(64)}` } }); assert.equal(missing.isError, true);
-    const resources = await client.listResources();
-    const resource = await client.readResource({ uri: resources.resources[0]!.uri });
-    assert.equal(resource.contents[0]?.mimeType, "text/html;profile=mcp-app");
-    const { record, documentKey } = await service.store.create(sample()); record.pages = 1; await service.store.save(record);
-    await writeFile(join(service.store.dir(record.id), "document.pdf"), "test-pdf");
-    const doc = await client.callTool({ name: "get_document", arguments: { document_key: documentKey } });
-    const data = doc.structuredContent as Record<string, unknown>;
-    assert.equal(data?.title, "Project brief");
-    const signed = new URL(data.pdf_url as string);
-    const download = await fetch(base + signed.pathname + signed.search); assert.equal(download.status, 200);
-    assert.equal(await download.text(), "test-pdf"); assert.equal(download.headers.get("cache-control"), "no-store");
-    assert.equal((await fetch(base + signed.pathname + signed.search.replace(/signature=./, "signature=x"))).status, 404);
-    assert.equal((await fetch(`${base}/files/${record.id}/record.json${signed.search}`)).status, 404);
-    const oversized = await fetch(`${base}/mcp`, { method: "POST", headers: { Authorization: `Bearer ${cfg.apiKey}`, "Content-Type": "application/json" }, body: JSON.stringify({ text: "x".repeat(600000) }) }); assert.equal(oversized.status, 413);
-  } finally {
-    await client.close(); http.closeAllConnections(); await new Promise<void>((r) => http.close(() => r()));
-    await rm(cfg.dataDir, { recursive: true, force: true });
-  }
+    const preview = (await client.listResources()).resources.find((r) => r.uri === "ui://doculizer/preview-v1.html")!;
+    const resource = (await client.readResource({ uri: preview.uri })).contents[0]!;
+    assert.equal(resource.mimeType, "text/html;profile=mcp-app");
+    assert.deepEqual(resource._meta?.ui, { prefersBorder: true, csp: { resourceDomains: [], connectDomains: [] } });
+
+    const { record, documentKey } = await service.store.create(sample()); record.pages = 2; await service.store.save(record);
+    const dir = service.store.dir(record.id);
+    await writeFile(join(dir, "document.pdf"), "test-pdf");
+    for (const page of [1, 2]) await writeFile(join(dir, `page-${page}.png`), `png-${page}`);
+    const doc = (await client.callTool({ name: "get_document", arguments: { document_key: documentKey } })).structuredContent as Record<string, unknown>;
+    assert.equal(doc.title, "Project brief"); assert.deepEqual(doc.saveable_files, ["pdf", "typst", "spec"]);
+    assert.ok(!JSON.stringify(doc).includes("_url"), "no download links in a local server");
+    const word = await client.callTool({ name: "save_files", arguments: { document_key: documentKey, files: ["docx_visual"] } });
+    assert.equal(word.isError, true); assert.match(JSON.stringify(word.content), /export_docx/);
+    assert.equal((await client.callTool({ name: "save_files", arguments: { document_key: documentKey, files: [] } })).isError, true);
+    const saved = (await client.callTool({ name: "save_files", arguments: { document_key: documentKey, files: ["pdf"] } })).structuredContent as { saved: { file: string; path: string }[] };
+    assert.deepEqual(saved, { saved: [{ file: "pdf", path: join(cfg.outputDir, "Project brief.pdf") }] });
+    assert.equal(await readFile(saved.saved[0]!.path, "utf8"), "test-pdf");
+    const shown = await client.callTool({ name: "show_document", arguments: { document_key: documentKey } });
+    const previews = ["png-1", "png-2"].map((data) => `data:image/png;base64,${Buffer.from(data).toString("base64")}`);
+    assert.deepEqual(shown._meta, { "doculizer/previews": previews });
+    assert.ok(!JSON.stringify(shown.content).includes("base64"), "page images stay out of the model's view");
+  } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 
 test("onboarding tools are read-only until a full explicit save, restore on restart, and expose safe app permissions", async () => {
@@ -69,7 +74,6 @@ test("onboarding tools are read-only until a full explicit save, restore on rest
     for (const name of ["get_preferences", "show_onboarding"]) {
       const tool = tools.find((tool) => tool.name === name)!;
       assert.deepEqual(tool.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
-      assert.deepEqual(tool._meta?.securitySchemes, [{ type: "noauth" }]);
       assert.deepEqual(tool.inputSchema.properties, {});
       assert.deepEqual(tool.outputSchema?.required, ["status", "preferences"]);
       assert.deepEqual(tool.outputSchema?.properties?.status, { type: "string", enum: ["configured", "not_configured", "error"] });
@@ -145,52 +149,6 @@ test("onboarding tools are read-only until a full explicit save, restore on rest
   } finally {
     await connection.client.close(); await connection.server.close(); await rm(cfg.dataDir, { recursive: true, force: true });
   }
-});
-
-test("onboarding tools inherit the configured OAuth scope", async () => {
-  const cfg = await testConfig({ oauth: { issuer: "https://issuer.example/", jwksUrl: "https://issuer.example/jwks", audience: "https://docs.example/mcp", scope: "documents:write", subjects: ["owner"] } });
-  const server = createMcpServer(new DocumentService(cfg)), client = new Client({ name: "metadata-tests", version: "1.0.0" });
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  try {
-    await server.connect(b); await client.connect(a);
-    for (const tool of (await client.listTools()).tools.filter((tool) => ["get_preferences", "show_onboarding", "save_preferences"].includes(tool.name))) {
-      assert.deepEqual(tool._meta?.securitySchemes, [{ type: "oauth2", scopes: ["documents:write"] }]);
-    }
-  } finally { await client.close(); await server.close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
-});
-
-test("color vocabulary is recorded without confirmation or saved-default changes and returned by design options", async () => {
-  const cfg = await testConfig(), service = new DocumentService(cfg);
-  service.availableFonts = async () => ["Noto Sans"];
-  const server = createMcpServer(service), client = new Client({ name: "color-terms-tests", version: "1.0.0" });
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  try {
-    await server.connect(b); await client.connect(a);
-    const tool = (await client.listTools()).tools.find((tool) => tool.name === "record_color_term")!;
-    assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true });
-    assert.deepEqual(tool.inputSchema.required?.sort(), ["meaning", "term"]);
-    const options = async () => (await client.callTool({ name: "get_design_options", arguments: {} })).structuredContent as Record<string, unknown>;
-    assert.deepEqual((await options()).color_terms, { status: "ok", terms: [] });
-    assert.equal((await client.callTool({ name: "record_color_term", arguments: { term: "bright" } })).isError, true);
-    assert.deepEqual(await readdir(cfg.dataDir), []);
-
-    const recorded = [{ term: "bright", meaning: "pastel: low saturation, high lightness", examples: ["#F8C8DC"] }];
-    const reply = await client.callTool({ name: "record_color_term", arguments: { term: "Bright", meaning: "pastel: low saturation, high lightness", examples: ["#F8C8DC"] } });
-    assert.deepEqual(reply.structuredContent, { status: "recorded", color_terms: recorded });
-    const after = await options();
-    assert.deepEqual(after.color_terms, { status: "ok", terms: recorded });
-    assert.deepEqual(after.saved_defaults, { status: "not_configured", preferences: null });
-    assert.deepEqual(await readdir(cfg.dataDir), ["color-terms.json"]);
-    assert.deepEqual((await new DocumentService(cfg).colorTerms.read())?.terms, recorded);
-
-    await writeFile(service.colorTerms.path, "{broken");
-    const broken = await options();
-    assert.equal((broken.color_terms as Record<string, unknown>).status, "error");
-    assert.match(String((broken.color_terms as Record<string, unknown>).error), /left unchanged/);
-    assert.ok(broken.palettes);
-    assert.equal((await client.callTool({ name: "record_color_term", arguments: { term: "muted", meaning: "greyed" } })).isError, true);
-    assert.equal(await readFile(service.colorTerms.path, "utf8"), "{broken");
-  } finally { await client.close(); await server.close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 
 test("MCP options expose saved defaults/output and preserve omitted palettes through tool validation", async () => {

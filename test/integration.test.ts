@@ -7,8 +7,7 @@ import { DocumentService, comparePng } from "../src/service.js";
 import { run } from "../src/process.js";
 import { PNG } from "pngjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { createApp } from "../src/http.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { sample, testConfig } from "./helpers.js";
 import { defaultPalette } from "../src/preference-defaults.js";
 
@@ -75,31 +74,24 @@ test("visual pixel check rejects dimension mismatches and missing content even o
   assert.equal(comparePng(a, make(100, 101, true)), null);
   assert.equal(comparePng(a, blank)!.foreground, 1);
 });
-test("MCP over HTTP creates a real design, exports it and serves the signed DOCX", { skip: !enabled, timeout: 180000 }, async () => {
-  const cfg = await testConfig(), service = new DocumentService(cfg);
-  await service.init();
-  const http = createApp(service).listen(0, "127.0.0.1");
-  await new Promise<void>((r) => http.once("listening", r));
-  const address = http.address(); if (!address || typeof address === "string") throw new Error();
-  const base = `http://127.0.0.1:${address.port}`, client = new Client({ name: "cli-integration", version: "1.0.0" });
+test("the stdio server creates a real design, exports it and saves the DOCX to the user's folder", { skip: !enabled, timeout: 180000 }, async () => {
+  const cfg = await testConfig(), client = new Client({ name: "cli-integration", version: "1.0.0" });
+  const env = { ...process.env as Record<string, string>, DATA_DIR: cfg.dataDir, DOCULIZER_OUTPUT_DIR: cfg.outputDir, TYPST_BIN: cfg.typst, WORDCRAFT_BIN: cfg.wordcraft };
   try {
-    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`)));
-    const designed = await client.callTool({ name: "design_document", arguments: { document: { title: "HTTP transport proof", blocks: [{ type: "paragraph", text: "A real Typst document from an MCP request." }] } } });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", "tsx", "src/index.ts"], env, stderr: "ignore" }));
+    const designed = await client.callTool({ name: "design_document", arguments: { document: { title: "Stdio transport proof", blocks: [{ type: "paragraph", text: "A real Typst document from an MCP request." }] } } });
     assert.notEqual(designed.isError, true);
     const design = designed.structuredContent as Record<string, unknown>;
     assert.equal(design.page_count, 1);
     assert.ok((designed.content as { type: string }[]).some((c) => c.type === "image"));
     const exported = await client.callTool({ name: "export_docx", arguments: { document_key: design.document_key, mode: "visual" } });
     assert.notEqual(exported.isError, true);
-    const data = exported.structuredContent as { export: { download_url: string; verification: string } };
-    assert.match(data.export.verification, /All 1 pages checked/);
-    const downloadUrl = new URL(data.export.download_url);
-    const response = await fetch(base + downloadUrl.pathname + downloadUrl.search);
-    assert.equal(response.status, 200);
-    assert.ok(response.headers.get("content-type")?.includes("wordprocessingml.document"));
-    const zip = unzipSync(new Uint8Array(await response.arrayBuffer()));
-    assert.ok(zip["word/document.xml"]);
-  } finally { await client.close(); http.closeAllConnections(); await new Promise<void>((r) => http.close(() => r())); await rm(cfg.dataDir, { recursive: true, force: true }); }
+    assert.match((exported.structuredContent as { export: { verification: string } }).export.verification, /All 1 pages checked/);
+    const saved = await client.callTool({ name: "save_files", arguments: { document_key: design.document_key, files: ["docx_visual"] } });
+    const path = (saved.structuredContent as { saved: { path: string }[] }).saved[0]!.path;
+    assert.equal(path, join(cfg.outputDir, "Stdio transport proof (visual).docx"));
+    assert.ok(unzipSync(await readFile(path))["word/document.xml"]);
+  } finally { await client.close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 
 test("saved dark defaults survive restart and render real PDF plus both Word modes without changing preferences", { skip: !enabled, timeout: 180000 }, async () => {

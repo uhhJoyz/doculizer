@@ -3,7 +3,7 @@ import { resolve, join } from "node:path";
 import { config } from "../src/config.js";
 import { DocumentService } from "../src/service.js";
 
-const cfg = config({ ...process.env, ALLOW_ANONYMOUS_LOCAL: process.env.ALLOW_ANONYMOUS_LOCAL ?? "true" });
+const cfg = config();
 const service = new DocumentService(cfg);
 await service.init();
 const input = JSON.parse(await readFile(resolve(process.argv[2] ?? "examples/proposal.json"), "utf8"));
