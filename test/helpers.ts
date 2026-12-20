@@ -8,5 +8,5 @@ export const sample = () => documentSchema.parse({ title: "Project brief", block
 export async function testConfig(extra: Partial<Config> = {}): Promise<Config> {
   // Saved deliverables land inside the temporary data directory, created on first save.
   const dataDir = await mkdtemp(join(tmpdir(), "doculizer-test-"));
-  return { ...config({ TYPST_BIN: process.env.TYPST_BIN, WORDCRAFT_BIN: process.env.WORDCRAFT_BIN }), dataDir, outputDir: join(dataDir, "Saved"), ...extra };
+  return { ...config({ TYPST_BIN: process.env.TYPST_BIN, WORDCRAFT_BIN: process.env.WORDCRAFT_BIN }), dataDir, imageDir: join(dataDir, "images"), outputDir: join(dataDir, "Saved"), ...extra };
 }

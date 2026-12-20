@@ -11,7 +11,7 @@ import { build } from "esbuild";
 import { unzipSync } from "fflate";
 import { run } from "../src/process.js";
 
-const NODE = "26.15.1", TYPST = "0.15.1", WORDCRAFT = "0.13.2";
+const NODE = "26.15.1", TYPST = "0.15.1", WORDCRAFT = "0.13.2", VECTORCRAFT = "0.26.0";
 // Static Noto Sans from the official Noto site repository, pinned by commit and hash.
 const FONT_BASE = "https://raw.githubusercontent.com/notofonts/notofonts.github.io/1b7533d520de10deaac4179bd5c4735410868e2f/fonts";
 const FONTS: Record<string, [path: string, sha256: string]> = {
@@ -110,6 +110,8 @@ const typstName = `typst-${cpu}-${os === "win32" ? "pc-windows-msvc.zip" : os ==
 const typst = await install(await githubAsset("typst/typst", `v${TYPST}`, typstName), `typst${exe}`, "typst", () => true);
 const wordcraftName = os === "win32" ? `wordcraft-${WORDCRAFT}-windows-${arch}-portable.zip` : os === "darwin" ? `wordcraft-cli-${WORDCRAFT}-macos-universal.zip` : `wordcraft-${WORDCRAFT}-linux-${cpu}.tar.gz`;
 const wordcraft = await install(await githubAsset("storytold/wordcraft", `v${WORDCRAFT}`, wordcraftName), `wordcraft-cli${exe}`, "wordcraft", () => true);
+const vectorcraftName = os === "win32" ? `vectorcraft-${VECTORCRAFT}-windows-${arch}-portable.zip` : os === "darwin" ? `vectorcraft-cli-${VECTORCRAFT}-macos-universal.zip` : `vectorcraft-${VECTORCRAFT}-linux-${cpu}.tar.gz`;
+const vectorcraft = await install(await githubAsset("storytold/vectorcraft", `v${VECTORCRAFT}`, vectorcraftName), `vectorcraft-cli${exe}`, "vectorcraft", () => true);
 if (os === "win32") {
   const [name, digest] = PYTHON_EMBED[arch]!;
   const dir = await extract(await download(`https://www.python.org/ftp/python/${PYTHON}/${name}`, digest), (file) => file === "vcruntime140.dll" || file === "LICENSE.txt");
@@ -124,10 +126,10 @@ if (os === "win32") {
 await mkdir(join(out, "fonts"), { recursive: true });
 for (const [name, [path, digest]] of Object.entries(FONTS)) await copyFile(await download(`${FONT_BASE}/${path}`, digest), join(out, "fonts", name));
 
-// One self-contained server file; record the licenses of every bundled package.
+// Self-contained server files; record the licenses of every bundled package.
 const bundle = await build({
-  entryPoints: ["src/index.ts"], outfile: join(out, "server", "index.mjs"), bundle: true, platform: "node", format: "esm", target: "node22",
-  banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
+  entryPoints: { index: "src/index.ts", vectorcraft: "src/vectorcraft.ts" }, outdir: join(out, "server"), outExtension: { ".js": ".mjs" }, bundle: true, platform: "node", format: "esm", target: "node22",
+  banner: { js: "import { createRequire as createRequireForBundle } from 'node:module'; const require = createRequireForBundle(import.meta.url);" },
   legalComments: "none", metafile: true, logLevel: "warning",
 });
 const packages = new Set(Object.keys(bundle.metafile.inputs).map((input) => /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(input)?.[1]).filter((p): p is string => !!p));
@@ -138,15 +140,29 @@ for (const pkg of [...packages].sort()) {
 }
 await writeFile(join(out, "notices", "server-dependencies.md"), `# Bundled server dependencies\n\n${licenses.join("\n\n")}\n`);
 
-const manifest = JSON.parse(await readFile("plugin.json", "utf8"));
-await writeFile(join(out, "plugin.json"), JSON.stringify(manifest, null, 2) + "\n");
-await writeFile(join(out, "mcp.json"), JSON.stringify({
-  $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
-  mcpServers: { doculizer: { type: "stdio", command: `\${PLUGIN_ROOT}/runtime/node${exe}`, args: ["${PLUGIN_ROOT}/server/index.mjs"], cwd: "${PLUGIN_ROOT}" } },
+// ChatGPT Desktop's runtime (Codex 0.179) starts a plugin's MCP servers only from
+// the Codex manifest layout its own bundled plugins use: .codex-plugin/plugin.json
+// pointing at .mcp.json, launched through a shell with paths relative to the plugin
+// root. A portable root mcp.json is ignored, so generate that layout from plugin.json.
+const manifest = JSON.parse(await readFile("plugin.json", "utf8")), openai = manifest.extensions["com.openai"];
+await mkdir(join(out, ".codex-plugin"));
+await writeFile(join(out, ".codex-plugin", "plugin.json"), JSON.stringify({
+  name: manifest.name, version: manifest.version, description: manifest.description, keywords: manifest.keywords,
+  skills: "./skills/", mcpServers: "./.mcp.json", onboardingSkill: openai.onboardingSkill, interface: openai.interface,
+}, null, 2) + "\n");
+await mkdir(join(out, "scripts"));
+const launcher = os === "win32"
+  ? { file: "launch.cmd", command: "cmd.exe", prefix: ["/d", "/s", "/c", "call", "./scripts/launch.cmd"], body: '@echo off\r\nrem Start a Doculizer MCP server with the plugin\'s bundled Node runtime.\r\n"%~dp0..\\runtime\\node.exe" %*\r\nexit /b\r\n' }
+  : { file: "launch.sh", command: "/bin/sh", prefix: ["./scripts/launch.sh"], body: '#!/bin/sh\n# Start a Doculizer MCP server with the plugin\'s bundled Node runtime.\nexec "$(dirname "$0")/../runtime/node" "$@"\n' };
+await writeFile(join(out, "scripts", launcher.file), launcher.body, { mode: 0o755 });
+await writeFile(join(out, ".mcp.json"), JSON.stringify({
+  mcpServers: Object.fromEntries(["doculizer", "vectorcraft"].map((name) => [name, {
+    command: launcher.command, args: [...launcher.prefix, `./server/${name === "doculizer" ? "index" : name}.mjs`], cwd: ".", startup_timeout_sec: 60,
+  }])),
 }, null, 2) + "\n");
 await cp("skills", join(out, "skills"), { recursive: true });
 
 // Fail the build rather than ship a renderer that cannot run on this host.
-if (target === `${process.platform}-${process.arch}`) for (const tool of [typst, wordcraft]) console.log((await run(tool, ["--version"], out)).trim());
-await build({ entryPoints: ["scripts/smoke.ts"], outfile: resolve("build", "smoke.mjs"), bundle: true, platform: "node", format: "esm", target: "node22", banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" }, logLevel: "warning" });
+if (target === `${process.platform}-${process.arch}`) for (const tool of [typst, wordcraft, vectorcraft]) console.log((await run(tool, ["--version"], out)).trim());
+await build({ entryPoints: ["scripts/smoke.ts"], outfile: resolve("build", "smoke.mjs"), bundle: true, platform: "node", format: "esm", target: "node22", banner: { js: "import { createRequire as createRequireForBundle } from 'node:module'; const require = createRequireForBundle(import.meta.url);" }, logLevel: "warning" });
 console.log(`Plugin: ${out}\nSmoke test: ${resolve("build", "smoke.mjs")} (run with the bundled runtime: <plugin>/runtime/node${exe} build/smoke.mjs <plugin>)`);

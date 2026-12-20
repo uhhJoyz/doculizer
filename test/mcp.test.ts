@@ -31,7 +31,10 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     assert.deepEqual(save.inputSchema.required?.sort(), ["document_key", "files"]);
     assert.ok(tools.tools.every((t) => t._meta?.securitySchemes === undefined), "a local server declares no remote auth");
     const options = await client.callTool({ name: "get_design_options", arguments: {} });
-    assert.ok((options.structuredContent as Record<string, unknown>)?.palettes);
+    const optionData = options.structuredContent as Record<string, unknown>;
+    assert.ok(optionData.palettes);
+    assert.equal(optionData.image_folder, join(cfg.dataDir, "images"));
+    assert.ok((optionData.supported_blocks as string[]).includes("image"));
     const invalid = await client.callTool({ name: "design_document", arguments: { document: { title: "Missing blocks" } } }); assert.equal(invalid.isError, true);
     const missing = await client.callTool({ name: "get_document", arguments: { document_key: `${"a".repeat(32)}.${"b".repeat(64)}` } }); assert.equal(missing.isError, true);
     const preview = (await client.listResources()).resources.find((r) => r.uri === "ui://doculizer/preview-v1.html")!;

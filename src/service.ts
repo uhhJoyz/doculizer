@@ -2,9 +2,9 @@ import { isAbsolute, join } from "node:path";
 import { constants } from "node:fs";
 import { copyFile, mkdir, readFile, rm, writeFile, stat } from "node:fs/promises";
 import { PNG } from "pngjs";
-import { documentInputSchema, documentSchema } from "./model.js";
-import { makeTypst } from "./typst.js";
-import { editableDocument, visualDocument } from "./wordcraft.js";
+import { dimensions, documentInputSchema, documentSchema, type DocumentSpec } from "./model.js";
+import { makeTypst, quote } from "./typst.js";
+import { editableDocument, visualDocument, type RasterImage } from "./wordcraft.js";
 import { Gate, run, ToolError } from "./process.js";
 import { Store, type SavedDocument, type ExportInfo } from "./store.js";
 import type { Config } from "./config.js";
@@ -35,12 +35,19 @@ export class DocumentService {
       }
     }
     const spec = documentSchema.parse(document);
+    const images = await readImages(spec);
     return this.gate.use(async () => {
       if (!(await this.availableFonts()).includes(spec.typography.font)) throw new ToolError(`Font '${spec.typography.font}' is not installed. Call get_design_options for available fonts.`);
       const { record, documentKey } = await this.store.create(spec), dir = this.store.dir(record.id);
       try {
         await writeFile(join(dir, "document.json"), JSON.stringify(spec, null, 2), { mode: 0o600 });
-        await writeFile(join(dir, "document.typ"), makeTypst(spec), { mode: 0o600 });
+        // Designs keep their own copies, so exports never depend on the original files.
+        record.images = await Promise.all(images.map(async ({ bytes, type }, i) => {
+          const name = `image-${i + 1}.${type}`;
+          await writeFile(join(dir, name), bytes, { mode: 0o600 });
+          return name;
+        }));
+        await writeFile(join(dir, "document.typ"), makeTypst(spec, record.images), { mode: 0o600 });
         await this.typst(["compile", "--root", dir, "document.typ", "document.pdf"], dir);
         const pages = JSON.parse(await this.typst(["query", "--root", dir, "document.typ", "<doculizer-pages>", "--field", "value", "--one"], dir)) as unknown;
         if (typeof pages !== "number" || !Number.isInteger(pages) || pages < 1 || pages > this.cfg.maxPages) throw new ToolError(`Document exceeds the ${this.cfg.maxPages}-page limit; shorten it or split it into parts`);
@@ -52,6 +59,25 @@ export class DocumentService {
     });
   }
   // Bundled fonts supplement, never replace, the user's installed fonts.
+  // Word gets each image as a PNG rendered by Typst at its laid-out width, so SVG
+  // and photos alike keep the size and aspect ratio they have in the PDF.
+  private async rasterImages(record: SavedDocument): Promise<RasterImage[]> {
+    const dir = this.store.dir(record.id), spec = record.spec;
+    const column = dimensions(spec).w - 2 * spec.page.margin_pt;
+    const blocks = spec.blocks.filter((b) => b.type === "image");
+    return Promise.all(blocks.map(async (block, i) => {
+      const stem = `raster-${i + 1}`, file = record.images?.[i];
+      if (!file) throw new ToolError("This design predates image support; design it again to export images.");
+      const w = column * block.width_pct / 100;
+      await writeFile(join(dir, `${stem}.typ`), `#set page(width: ${w}pt, height: auto, margin: 0pt, fill: none)\n#image(${quote(file)}, width: 100%)\n`, { mode: 0o600 });
+      try {
+        await this.typst(["compile", "--root", dir, "--format", "png", "--ppi", String(this.cfg.dpi), `${stem}.typ`, `${stem}.png`], dir);
+        const data = await readFile(join(dir, `${stem}.png`));
+        // PNG IHDR: width and height in pixels at bytes 16 and 20.
+        return { data, w, h: w * data.readUInt32BE(20) / data.readUInt32BE(16) };
+      } finally { await Promise.all([rm(join(dir, `${stem}.typ`), { force: true }), rm(join(dir, `${stem}.png`), { force: true })]); }
+    }));
+  }
   private typst([command, ...args]: string[], cwd: string) {
     return run(this.cfg.typst, [command!, ...this.cfg.fontPaths.flatMap((path) => ["--font-path", path]), ...args], cwd, this.cfg.timeoutMs);
   }
@@ -71,7 +97,7 @@ export class DocumentService {
     const dir = this.store.dir(record.id), stem = `document-${mode}`;
     const native = mode === "visual"
       ? await visualDocument(record.spec, Array.from({ length: record.pages }, (_, i) => join(dir, `page-${i + 1}.png`)))
-      : editableDocument(record.spec);
+      : editableDocument(record.spec, await this.rasterImages(record));
     await writeFile(join(dir, `${stem}.json`), JSON.stringify(native), { mode: 0o600 });
     // The final DOCX is written by WordCraft, never by a different DOCX library.
     await this.wc(["convert", `${stem}.json`, `${stem}.docx`], dir);
@@ -136,6 +162,37 @@ export class DocumentService {
     }
     return saved;
   }
+}
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024, MAX_TOTAL_IMAGE_BYTES = 60 * 1024 * 1024;
+// Identify an image by its content; the file name's extension is not trusted.
+export function imageType(bytes: Buffer): "png" | "jpg" | "svg" | null {
+  if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "jpg";
+  const head = bytes.subarray(bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0, 4096).toString("utf8");
+  return /^\s*(<\?xml[^>]*\?>\s*)?(<!--[\s\S]*?-->\s*|<!DOCTYPE[^>]*>\s*)*<svg[\s/>]/i.test(head) ? "svg" : null;
+}
+async function readImages(spec: DocumentSpec) {
+  const images: { bytes: Buffer; type: "png" | "jpg" | "svg" }[] = [];
+  let total = 0;
+  for (const block of spec.blocks) {
+    if (block.type !== "image") continue;
+    if (!isAbsolute(block.path)) throw new ToolError(`Image path must be absolute: ${block.path}`);
+    let bytes: Buffer;
+    try {
+      const info = await stat(block.path);
+      if (!info.isFile()) throw new ToolError(`Image path is not a file: ${block.path}`);
+      if (info.size > MAX_IMAGE_BYTES) throw new ToolError(`Image is larger than 20 MB: ${block.path}`);
+      bytes = await readFile(block.path);
+    } catch (e) {
+      if (e instanceof ToolError) throw e;
+      throw new ToolError(`Cannot read image ${block.path}: ${(e as NodeJS.ErrnoException).code ?? "unknown error"}`);
+    }
+    const type = imageType(bytes);
+    if (!type) throw new ToolError(`Not a PNG, JPEG or SVG image: ${block.path}`);
+    if ((total += bytes.length) > MAX_TOTAL_IMAGE_BYTES) throw new ToolError("Images in one document may total at most 60 MB");
+    images.push({ bytes, type });
+  }
+  return images;
 }
 export const SAVE_FILE_KINDS = ["pdf", "docx_visual", "docx_editable", "typst", "spec"] as const;
 export type SaveFile = (typeof SAVE_FILE_KINDS)[number];

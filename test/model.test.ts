@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { documentSchema, dimensions, resolvePalette } from "../src/model.js";
 import { makeTypst, quote } from "../src/typst.js";
-import { editableDocument } from "../src/wordcraft.js";
+import { editableDocument, type NativePara } from "../src/wordcraft.js";
 import { sample } from "./helpers.js";
 
 test("schema supplies portable defaults and both page orientations", () => {
@@ -41,4 +41,25 @@ test("custom palette and rich text map to native WordCraft properties; runs use 
   assert.equal(para.runs[0]!.props?.bold, true);
   assert.equal(para.runs[0]!.props?.color, "#ABCD00");
   assert.equal(para.runs[1]!.props?.link, "https://example.com");
+});
+
+test("image blocks need a path and alt text, have bounded width and count, and render in Typst and Word", () => {
+  const image = { type: "image", path: "/pictures/logo.svg", alt: "Library logo" };
+  assert.deepEqual(documentSchema.parse({ ...sample(), blocks: [image] }).blocks[0], { ...image, width_pct: 100, align: "center" });
+  for (const bad of [{ ...image, alt: "" }, { type: "image", path: "/x.png" }, { ...image, path: "" }, { ...image, width_pct: 5 }, { ...image, width_pct: 120 }, { ...image, align: "justify" }, { ...image, extra: 1 }]) {
+    assert.equal(documentSchema.safeParse({ ...sample(), blocks: [bad] }).success, false, JSON.stringify(bad));
+  }
+  assert.equal(documentSchema.safeParse({ ...sample(), blocks: Array(31).fill(image) }).success, false);
+  const spec = documentSchema.parse({ ...sample(), blocks: [{ ...image, caption: '"Quoted" #panic()', width_pct: 60, align: "right" }] });
+  const typ = makeTypst(spec, ["image-1.svg"]);
+  assert.ok(typ.includes('align(right, { image("image-1.svg", width: 60%, alt: "Library logo"); v(4pt);'));
+  assert.ok(typ.includes(quote('"Quoted" #panic()')), "captions stay literal text");
+  assert.throws(() => makeTypst(spec), /Missing image file/);
+  const native = editableDocument(spec, [{ data: Buffer.from("png-bytes"), w: 200, h: 100 }]);
+  const [, picture, caption] = native.body as NativePara[];
+  assert.deepEqual(native.media, { "image-1.png": Buffer.from("png-bytes").toString("base64") });
+  assert.deepEqual(picture!.objects, [{ type: "image", media: "image-1.png", w: 200, h: 100, alt: "Library logo" }]);
+  assert.equal(picture!.props.align, "right"); assert.equal(picture!.props.keepNext, true);
+  assert.equal(caption!.text, '"Quoted" #panic()');
+  assert.throws(() => editableDocument(spec), /Missing raster/);
 });

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile, rm, stat } from "node:fs/promises";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { unzipSync, strFromU8 } from "fflate";
 import { DocumentService, comparePng } from "../src/service.js";
@@ -119,5 +119,36 @@ test("saved dark defaults survive restart and render real PDF plus both Word mod
     assert.ok(strFromU8(zip["word/styles.xml"]!).includes(defaultPalette(saved)!.text.slice(1)));
     assert.match(strFromU8(zip["word/document.xml"]!), /<w:background[^>]*w:color="000000"/);
     assert.equal(await readFile(first.preferences.path, "utf8"), before);
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("SVG and PNG images are copied into the design, drawn by Typst and placed in both Word modes", { skip: !enabled, timeout: 180000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  await service.init();
+  try {
+    const svg = join(cfg.dataDir, "banner.svg"), png = join(cfg.dataDir, "block.png");
+    await writeFile(svg, '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100" viewBox="0 0 300 100"><rect width="300" height="100" fill="#087E8B"/></svg>');
+    const block = new PNG({ width: 40, height: 20 });
+    for (let i = 0; i < block.data.length; i += 4) block.data.set([200, 30, 30, 255], i);
+    await writeFile(png, PNG.sync.write(block));
+    const { record, documentKey } = await service.design({ title: "Images", blocks: [
+      { type: "paragraph", text: "Before the images." },
+      { type: "image", path: svg, alt: "Teal banner", caption: "Our banner", width_pct: 50 },
+      { type: "image", path: png, alt: "Red block", width_pct: 30, align: "left" },
+    ] });
+    assert.deepEqual(record.images, ["image-1.svg", "image-2.png"]);
+    await rm(svg); await rm(png); // The design keeps its own copies.
+    const page = PNG.sync.read(await readFile(join(service.store.dir(record.id), "page-1.png")));
+    const has = (rgb: number[]) => { for (let i = 0; i < page.data.length; i += 4) if (rgb.every((v, c) => Math.abs(page.data[i + c]! - v) < 8)) return true; return false; };
+    assert.ok(has([8, 126, 139]), "SVG banner drawn"); assert.ok(has([200, 30, 30]), "PNG block drawn");
+    const editable = await service.export(documentKey, "editable"), visual = await service.export(documentKey, "visual");
+    assert.match(visual.info.verification, /All 1 pages checked/);
+    const zip = unzipSync(await readFile(join(service.store.dir(record.id), editable.info.file)));
+    assert.equal(Object.keys(zip).filter((k) => /^word\/media\/.+\.png$/.test(k)).length, 2);
+    const xml = strFromU8(zip["word/document.xml"]!);
+    assert.ok(xml.includes("Our banner")); assert.ok(xml.includes("Teal banner"));
+    const [banner, red] = [...xml.matchAll(/<wp:extent cx="(\d+)" cy="(\d+)"/g)].map((m) => Number(m[1]) / Number(m[2]));
+    assert.ok(Math.abs(banner! - 3) < 0.05, `banner keeps its 3:1 aspect ratio (${banner})`);
+    assert.ok(Math.abs(red! - 2) < 0.05, `PNG keeps its 2:1 aspect ratio (${red})`);
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
 });

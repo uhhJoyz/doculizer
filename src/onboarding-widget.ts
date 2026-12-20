@@ -46,7 +46,7 @@ export const onboardingWidget = `<!doctype html>
 <p id="error" role="alert"></p>
 <form id="preferences-form">
   <fieldset disabled><legend>How would you like to source images?</legend><div class="options">${radios("image_source", IMAGE_SOURCE_CHOICES.map((choice) => ({ ...choice, label: choice.id === "stock" ? "Internet stock photos (found by the agent)" : choice.label })))}</div>
-    <p class="hint">This saves your source preference; image search, generation and placement are not available in Doculizer yet.</p>
+    <p class="hint">Generated images are drawn with the bundled VectorCraft, or ChatGPT's own image generation for styles it can't draw. Stock photo search isn't available yet.</p>
   </fieldset>
   <fieldset disabled><legend>${escapeHtml(BRIGHTNESS_QUESTION)}</legend><div class="comparison"><div class="brightness-options">${brightness}</div></div></fieldset>
   <fieldset disabled><legend>Would you like a black or white background on your documents?</legend><div class="options">${radios("background", BACKGROUND_CHOICES.map((choice) => ({ ...choice, label: choice.id === "custom" ? "Custom: you tell me" : choice.label })))}</div>

@@ -34,7 +34,10 @@ function base(d: DocumentSpec): NativeDocument {
     settings: { pageColor: resolvePalette(d).background, majorFont: d.typography.font, minorFont: d.typography.font },
   };
 }
-export function editableDocument(d: DocumentSpec): NativeDocument {
+// A placed image for the editable export: PNG bytes rendered at its laid-out size in points.
+export interface RasterImage { data: Buffer; w: number; h: number }
+// `images` holds one raster per image block, in block order.
+export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): NativeDocument {
   const doc = base(d), p = resolvePalette(d), size = d.typography.size_pt;
   const style = (id: string, chr: Props, para: Props = {}) => ({ id, name: id, kind: "paragraph", basedOn: id === "Normal" ? null : "Normal", next: "Normal", quick: true, chr, para });
   doc.styles = {
@@ -50,7 +53,8 @@ export function editableDocument(d: DocumentSpec): NativeDocument {
   doc.body.push(paragraph(d.title, d, { style: "Title" }));
   if (d.subtitle) doc.body.push(paragraph(d.subtitle, d, { style: "Subtitle" }));
   doc.numbering = { abstracts: [], nums: [] };
-  let listId = 0;
+  doc.media = {};
+  let listId = 0, image = 0;
   const border = (color: string, width: number) => ({ style: "single", width, color });
   for (const b of d.blocks) {
     switch (b.type) {
@@ -89,6 +93,16 @@ export function editableDocument(d: DocumentSpec): NativeDocument {
         break;
       case "divider": doc.body.push(paragraph("", d, { borders: { bottom: border(p.border, 0.6) }, lineSpacing: { rule: "exactly", value: 1 } })); break;
       case "page_break": doc.body.push(paragraph("\f", d, { spaceAfter: 0 })); break;
+      case "image": {
+        const raster = images[image++];
+        if (!raster) throw new Error("Missing raster for an image block");
+        const media = `image-${image}.png`;
+        doc.media[media] = raster.data.toString("base64");
+        doc.body.push({ kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", align: b.align, spaceAfter: b.caption ? 4 : 8, keepNext: !!b.caption },
+          objects: [{ type: "image", media, w: raster.w, h: raster.h, alt: b.alt }] });
+        if (b.caption) doc.body.push(paragraph(b.caption, d, { align: b.align }, { size: size * 0.85, color: p.muted }));
+        break;
+      }
     }
   }
   doc.parts = {};

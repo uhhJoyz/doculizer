@@ -6,3 +6,6 @@ dependencies:
     - type: "mcp"
       value: "doculizer"
       description: "Palette-aware Typst design, preview, WordCraft export and saving files (bundled local server)"
+    - type: "mcp"
+      value: "vectorcraft"
+      description: "Vector artwork for document images, exported into Doculizer's image folder (bundled local server)"

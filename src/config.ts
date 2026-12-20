@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 export const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export interface Config {
-  dataDir: string; outputDir: string; typst: string; wordcraft: string; fontPaths: string[];
+  dataDir: string; imageDir: string; outputDir: string; typst: string; wordcraft: string; vectorcraft: string; fontPaths: string[];
   ttlMs: number; maxDocuments: number; maxPages: number; dpi: number;
   concurrency: number; timeoutMs: number;
 }
@@ -31,11 +31,13 @@ export function config(env: NodeJS.ProcessEnv = process.env, root = packageRoot,
     const bundled = join(root, "tools", name + exe);
     return existsSync(bundled) ? bundled : name;
   };
-  const fonts = join(root, "fonts");
+  const fonts = join(root, "fonts"), dataDir = resolve(env.DATA_DIR || defaultDataDir(env, platform, home));
   return {
-    dataDir: resolve(env.DATA_DIR || defaultDataDir(env, platform, home)),
+    // VectorCraft may read and write only the image folder; documents may place images from anywhere.
+    dataDir, imageDir: join(dataDir, "images"),
     outputDir: resolve(env.DOCULIZER_OUTPUT_DIR || join(home, "Documents", "Doculizer")),
     typst: binary(env.TYPST_BIN, "typst"), wordcraft: binary(env.WORDCRAFT_BIN, "wordcraft-cli"),
+    vectorcraft: binary(env.VECTORCRAFT_BIN, "vectorcraft-cli"),
     fontPaths: existsSync(fonts) ? [fonts] : [],
     ttlMs: integer("DOCUMENT_TTL_HOURS", 168, 1, 720) * 3600000,
     maxDocuments: integer("MAX_DOCUMENTS", 100, 1, 10000), maxPages: integer("MAX_PAGES", 20, 1, 50),

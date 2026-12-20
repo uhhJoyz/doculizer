@@ -2,7 +2,7 @@
 
 A self-contained **ChatGPT Desktop plugin**: save your document defaults, design with **Typst**, and save PDF, **Word using `wordcraft-cli`**, or both to your computer.
 
-Everything runs locally. The package bundles its MCP server, a Node.js runtime, Typst, the WordCraft CLI and the Noto Sans fonts; ChatGPT Desktop starts the server over stdio (a *Desktop only* plugin). There is no hosted service, sign-in, download link or OpenAI API key. Nothing is installed globally on the user's computer.
+Everything runs locally. The package bundles its MCP server, a Node.js runtime, Typst, the WordCraft CLI, VectorCraft's MCP server for drawing images, and the Noto Sans fonts; ChatGPT Desktop starts both servers over stdio (a *Desktop only* plugin). There is no hosted service, sign-in, download link or OpenAI API key. Nothing is installed globally on the user's computer.
 
 ## What works
 
@@ -12,6 +12,7 @@ Everything runs locally. The package bundles its MCP server, a Node.js runtime, 
 - A learned color vocabulary: whenever the user's meaning for a color word ("bright", "muted", "earthy"…) differs from ChatGPT's, the term, its meaning and matching hex examples are recorded and applied in later conversations.
 - Configurable font, size, line spacing, page size/orientation, margins, headers, footers and page numbers.
 - Rich-text paragraphs, three heading levels, lists, tables, callouts, quotes, dividers and page breaks.
+- Images: PNG, JPEG or SVG image blocks with alt text, captions, width and alignment. ChatGPT draws artwork with the bundled VectorCraft tools and falls back to its built-in image generation only for art styles vector drawing can't recreate.
 - Typst PDF, `.typ` source and JSON specification; an inline MCP Apps page-preview card.
 - Immutable designs, revisions by re-rendering a modified specification, and export of the **existing** design without rewriting its content.
 - Final files saved to `Documents/Doculizer` (or a folder the user names), never overwriting existing files; bounded rendering and expiring internal design storage.
@@ -42,11 +43,25 @@ The form asks four questions:
 
 Brightness uses **three horizontally compared vertical stacks** of six color boxes: red, amber, green, cyan, blue and violet. Each horizontal row keeps the same hue, comparing high saturation/medium lightness (Vivid), high saturation/high lightness (Bright), and low saturation/high lightness (Soft). The form uses real colors, native radios and visible keyboard focus/selection, supports light/dark mode, and retains the comparison at narrow widths. A host without UI can use `get_preferences` / `save_preferences` conversationally; it must collect all explicit choices and confirm the complete values before saving.
 
-**Image sourcing is a stored preference only. Image search, generation and embedding are not implemented.** Custom backgrounds are saved as trimmed, literal design data: the model resolves them to a concrete, legible seven-role palette or asks clarification. The server does not execute the description or silently turn an unresolved custom background white.
+The image-source answer decides how document images are made (see [Images](#images)). Custom backgrounds are saved as trimmed, literal design data: the model resolves them to a concrete, legible seven-role palette or asks clarification. The server does not execute the description or silently turn an unresolved custom background white.
 
 Only explicit **Save** (or confirmed `save_preferences`) changes `preferences.json` in the data folder (see [Files and folders](#files-and-folders)). The versioned file is atomically replaced with private permissions and is separate from expiring designs. It lives outside the plugin install, so it survives form close/reopen, new conversations, Desktop restarts and plugin updates. Missing file means unconfigured; an invalid or unreadable file reports `status: "error"` and is never overwritten — repair or move it before saving again.
 
 Color words mean different things to different people: one user's "bright" is pastel, another's is middling saturation at about 75% lightness. Whenever ChatGPT's interpretation of a color word doesn't match the user's (a correction, or a clarification that differs from its assumption), the document workflow calls `record_color_term` without a confirmation step and tells the user what it recorded. Terms are case-insensitive and the newest meaning replaces the old one. They live in `color-terms.json` next to `preferences.json` (at most 200 terms; same atomic private writes and never-overwrite-invalid-data rules), are returned as `color_terms` by `get_design_options`, and take precedence over ChatGPT's own reading of those words; explicit hex values and named palettes still win. Recording a term never creates or changes `preferences.json`. To remove terms, edit that file.
+
+## Images
+
+A document can contain `image` blocks: an absolute `path` to a PNG, JPEG or SVG file, required `alt` text, an optional `caption`, `width_pct` of the text column (10–100, default 100) and `align`. The file type is identified from its content, not its name; each image may be at most 20 MB and 60 MB in total, with at most 30 images. The design copies each file, so later changes to the original don't alter it. Typst draws the images in the PDF; the editable Word export embeds each as a PNG rendered by Typst at its laid-out size, so SVG artwork keeps its proportions; the visual export contains them as part of the page images.
+
+Where images come from follows the saved image source unless the user asks otherwise:
+
+| Saved choice | What ChatGPT does |
+| --- | --- |
+| Generated images | Draws them with VectorCraft and exports them into the image folder. Only for an art style vector drawing can't recreate (photorealism, painterly textures…) does it use ChatGPT's built-in image generation, telling the user which is which. If VectorCraft fails, it asks before switching. |
+| Bring your own | Asks for the user's image files first; offers to draw one if they have none. |
+| Internet stock photos | Explains that stock search isn't available, then offers the user's files or a drawn image. |
+
+VectorCraft (`vectorcraft-cli mcp`, v0.26.0) is the plugin's second MCP server. [`src/vectorcraft.ts`](src/vectorcraft.ts) starts it without a window and confined to the image folder: it can read and write nothing else, and `agent_folders` reports that folder. Its 34 tools include `draw_shape`, `draw_path`, `add_text`, `set_paint`, `pathfinder`, `apply_effect`, `create_graph`, `render_preview` and `export`; see [VectorCraft's MCP reference](https://github.com/storytold/vectorcraft/blob/master/docs/mcp.md). The [document-design skill](skills/document-design/SKILL.md) tells ChatGPT how to size, draw, check and export artwork in the document's palette.
 
 ## Build the plugin
 
@@ -57,14 +72,19 @@ npm ci
 npm run package -- win32-x64     # or win32-arm64, linux-x64, linux-arm64, darwin-arm64, darwin-x64
 ```
 
-This writes `build/doculizer-<target>/`, the complete plugin folder (about 230 MB for Windows x64):
+This writes `build/doculizer-<target>/`, the complete plugin folder (about 460 MB for Windows x64, half of it VectorCraft):
 
 ```text
-plugin.json  mcp.json  skills/
-server/index.mjs          bundled MCP server (one file, no node_modules)
+.codex-plugin/plugin.json  manifest, generated from the repository's plugin.json
+.mcp.json                  the two MCP servers
+scripts/launch.cmd|.sh     starts a server with the bundled runtime
+skills/
+server/index.mjs          bundled Doculizer MCP server (one file, no node_modules)
+server/vectorcraft.mjs    launcher for VectorCraft's MCP server
 runtime/node[.exe]        Node.js 26.15.1
 tools/typst[.exe]         Typst 0.15.1
 tools/wordcraft-cli[.exe] WordCraft CLI 0.13.2
+tools/vectorcraft-cli[.exe] VectorCraft CLI 0.26.0 (contains its MCP server)
 tools/vcruntime140.dll    Windows only: Visual C++ runtime that Typst's MSVC build needs
 fonts/                    Noto Sans (OFL)
 notices/                  upstream licenses, including every bundled npm package
@@ -72,15 +92,18 @@ notices/                  upstream licenses, including every bundled npm package
 
 Windows does not ship `vcruntime140.dll`, and without it `typst.exe` exits with `STATUS_DLL_NOT_FOUND` (0xC0000135). The packager deploys Microsoft's signed copy app-locally, taken unmodified from Python 3.14.11's Windows embeddable package. It is Microsoft Distributable Code; `notices/vcruntime/` records its origin and the redistribution terms it carries. Check those terms before distributing the Windows package publicly.
 
-Every download is verified by SHA-256 before use: Node against nodejs.org's published `SHASUMS256.txt`, Typst and WordCraft against GitHub's release asset digests, and the fonts and Python package against hashes pinned in [`scripts/package.ts`](scripts/package.ts). Verified archives are cached in `.cache/downloads/`. Set `GITHUB_TOKEN` if GitHub API rate limits are hit. When the target matches the build machine, the bundled Typst and WordCraft are run once to prove they work.
+Every download is verified by SHA-256 before use: Node against nodejs.org's published `SHASUMS256.txt`, Typst, WordCraft and VectorCraft against GitHub's release asset digests, and the fonts and Python package against hashes pinned in [`scripts/package.ts`](scripts/package.ts). Verified archives are cached in `.cache/downloads/`. Set `GITHUB_TOKEN` if GitHub API rate limits are hit. When the target matches the build machine, the bundled Typst, WordCraft and VectorCraft are run once to prove they work.
 
-The generated `mcp.json` launches the bundled runtime:
+The package uses the Codex manifest layout that ChatGPT Desktop's own bundled plugins use: `.codex-plugin/plugin.json` points at `.mcp.json`, whose servers start through a shell with paths relative to the plugin root. Desktop (Codex runtime 0.179) ignores a portable root `mcp.json`: with one, the skills loaded but neither server was started. On Windows the generated `.mcp.json` is:
 
 ```json
-{ "type": "stdio", "command": "${PLUGIN_ROOT}/runtime/node.exe", "args": ["${PLUGIN_ROOT}/server/index.mjs"], "cwd": "${PLUGIN_ROOT}" }
+"doculizer":   { "command": "cmd.exe", "args": ["/d", "/s", "/c", "call", "./scripts/launch.cmd", "./server/index.mjs"], "cwd": "." },
+"vectorcraft": { "command": "cmd.exe", "args": ["/d", "/s", "/c", "call", "./scripts/launch.cmd", "./server/vectorcraft.mjs"], "cwd": "." }
 ```
 
-Then smoke-test the built folder with its own runtime. This launches the server exactly as `mcp.json` describes and designs, exports, previews and saves a real two-page document in temporary folders:
+macOS/Linux packages use `/bin/sh ./scripts/launch.sh` instead. The repository's root [`plugin.json`](plugin.json) stays the source for the manifest's name, version, onboarding skill and interface.
+
+Then smoke-test the built folder with its own runtime. This launches both servers exactly as `.mcp.json` tells Desktop to, draws and exports a banner with VectorCraft, and designs, exports, previews and saves a real two-page document containing it, all in temporary folders:
 
 ```sh
 build/doculizer-linux-x64/runtime/node build/smoke.mjs build/doculizer-linux-x64
@@ -114,7 +137,7 @@ robocopy .\doculizer-win32-x64 $dst /MIR /NFL /NDL /NJH /NJS
 '@)
 ```
 
-That replaces an existing personal `marketplace.json`; merge the entry by hand if you already have one. On macOS/Linux use `cp -R build/doculizer-<target> ~/.codex/plugins/doculizer` and the same JSON. Restart ChatGPT Desktop, open the Plugins Directory, choose **Local dev**, install Doculizer, then run its setup. Desktop copies the plugin into `~/.codex/plugins/cache/…`; after rebuilding, recopy the folder and restart Desktop. The plugin is usable only in threads that run locally.
+That replaces an existing personal `marketplace.json`; merge the entry by hand if you already have one. On macOS/Linux use `cp -R build/doculizer-<target> ~/.codex/plugins/doculizer` and the same JSON. Restart ChatGPT Desktop, open **Plugins**, choose **Local dev** in the source menu, install Doculizer, then run its setup. Desktop copies the plugin into `~/.codex/plugins/cache/local-dev/doculizer/<version>/`. After rebuilding, recopy the folder, bump the version in `plugin.json`, reinstall it from **Plugins** (or run the bundled CLI: `codex plugin add doculizer@local-dev`) and restart Desktop. `codex mcp list` should then show `doculizer` and `vectorcraft` as enabled. The plugin is usable only in threads that run locally.
 
 Publishing a plugin with a local MCP server to OpenAI's public directory is limited to partners OpenAI has approved ([desktop-only plugins](https://developers.openai.com/plugins/deploy/desktop-only)). Local marketplace installs and workspace publishing do not need that approval.
 
@@ -123,8 +146,9 @@ Publishing a plugin with a local MCP server to OpenAI's public directory is limi
 | What | Where | Override |
 | --- | --- | --- |
 | Saved files | `~/Documents/Doculizer`, or an absolute folder the user names | `DOCULIZER_OUTPUT_DIR` |
+| Images drawn by VectorCraft | `images` inside the data folder below; reported as `image_folder` by `get_design_options` | follows `DATA_DIR` |
 | Preferences, color terms, internal designs | Windows `%LOCALAPPDATA%\Doculizer`; macOS `~/Library/Application Support/Doculizer`; Linux `$XDG_DATA_HOME/doculizer` (default `~/.local/share/doculizer`) | `DATA_DIR` |
-| Typst / WordCraft | Bundled `tools/`, else `typst` / `wordcraft-cli` on `PATH` | `TYPST_BIN`, `WORDCRAFT_BIN` |
+| Typst / WordCraft / VectorCraft | Bundled `tools/`, else `typst` / `wordcraft-cli` / `vectorcraft-cli` on `PATH` | `TYPST_BIN`, `WORDCRAFT_BIN`, `VECTORCRAFT_BIN` |
 | Fonts | Bundled `fonts/` plus the user's installed fonts | — |
 
 Saved files use the document title as a portable file name (`Title.pdf`, `Title (visual).docx`, `Title (editable).docx`) and get a numbered suffix instead of overwriting. If Windows redirects Documents (for example to OneDrive), name the folder explicitly or set `DOCULIZER_OUTPUT_DIR`.
@@ -139,7 +163,7 @@ Internal designs (PDF, page images, exports) are kept for 7 days for revisions a
 | `show_onboarding` | Open the visual four-question form with existing values restored; no implicit save |
 | `save_preferences` | Save all four versioned choices only after explicit user Save/confirmation |
 | `record_color_term` | Record what a color word means to the user whenever it differed from the agent's interpretation |
-| `get_design_options` | Saved defaults/output, recorded color terms, shared swatches, resolved default palette, fonts, blocks and export tradeoffs |
+| `get_design_options` | Saved defaults/output, recorded color terms, shared swatches, resolved default palette, image folder, fonts, blocks and export tradeoffs |
 | `design_document` | Render a validated specification with Typst; return a page preview and `document_key` |
 | `get_document` | Retrieve a design's specification, exports and saveable files |
 | `export_docx` | Use WordCraft to export an existing design as `visual` or `editable` |
@@ -156,7 +180,7 @@ Omit `palette` to use saved brightness/background defaults (ocean if unconfigure
 }
 ```
 
-ChatGPT writes the content and chooses a structured layout. The server makes no LLM calls. It generates safe Typst code from the specification; arbitrary uploaded Typst programs, imported Word files, images, equations, columns and freeform page positioning are not exposed in this version. Preview images reach the card through the tool result's `_meta`, which is hidden from the model.
+ChatGPT writes the content and chooses a structured layout. The server makes no LLM calls. It generates safe Typst code from the specification; arbitrary uploaded Typst programs, imported Word files, stock photo search, equations, columns and freeform page positioning are not exposed in this version. Preview images reach the card through the tool result's `_meta`, which is hidden from the model.
 
 ## Development
 
@@ -169,7 +193,7 @@ npm run demo                      # writes a sample proposal and both Word expor
 npx @modelcontextprotocol/inspector npx tsx src/index.ts   # interactive tool testing
 ```
 
-The regular suite covers schema validation, local configuration and bundled-tool discovery, preference and color-term persistence/errors/private writes, swatch invariants, setup bridge/save behavior, legible default palettes, explicit overrides, text escaping, UTF-8 run lengths, document capabilities, safe file names and non-overwriting saves, MCP tool calls and both widgets. The integration suite generates real PDFs/DOCX, inspects OOXML, verifies multipage/landscape and saved dark-palette exports, exercises renderer failures, and drives the real stdio server. CI runs both on Ubuntu, using the packaged Linux tools.
+The regular suite covers schema validation, local configuration and bundled-tool discovery, preference and color-term persistence/errors/private writes, swatch invariants, setup bridge/save behavior, legible default palettes, explicit overrides, text escaping, UTF-8 run lengths, document capabilities, safe file names and non-overwriting saves, image validation (absolute paths, content sniffing, size limits) and rendering, MCP tool calls and both widgets. The integration suite generates real PDFs/DOCX, inspects OOXML, verifies multipage/landscape and saved dark-palette exports, places real SVG and PNG images in the PDF and both Word modes, exercises renderer failures, and drives the real stdio server. CI runs both on Ubuntu, using the packaged Linux tools.
 
 For visual exports, every page must have the same raster dimensions, ≤1% normalized mean RGB error overall and ≤6% on the union of foreground pixels. The foreground check avoids approving mostly-white pages with missing text. Those thresholds check WordCraft rendering only, not all Word implementations.
 
@@ -177,9 +201,9 @@ See [`test/chatgpt-evaluation.md`](test/chatgpt-evaluation.md) for **Desktop** i
 
 ### Not yet verified in ChatGPT Desktop
 
-- That Desktop expands `${PLUGIN_ROOT}` in `mcp.json`'s `command` (OpenAI's example only shows it in `args`/`cwd`).
 - That MCP Apps UI (setup swatch form, preview card) renders for a local stdio server, and that the card accepts `data:` images.
 - The skill dependency format for a bundled stdio server (`agents/openai.yaml` names the server without a URL).
+- That ChatGPT's built-in image generation in a local thread leaves a file the agent can pass as an image `path`.
 - macOS builds: Gatekeeper may quarantine the bundled binaries when copied from another machine.
 
 ## References

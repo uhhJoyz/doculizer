@@ -34,7 +34,16 @@ export const blockSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("quote"), text: richTextSchema, attribution: text.optional() }).strict(),
   z.object({ type: z.literal("divider") }).strict(),
   z.object({ type: z.literal("page_break") }).strict(),
+  z.object({
+    type: z.literal("image"),
+    path: z.string().min(1).max(1000).describe("Absolute path of a PNG, JPEG or SVG file on this computer, such as a VectorCraft export in image_folder"),
+    alt: text.min(1).max(500).describe("What the image shows, for readers who cannot see it"),
+    caption: text.max(500).optional(),
+    width_pct: z.number().min(10).max(100).default(100).describe("Width as a percentage of the text column; height follows the image's aspect ratio"),
+    align: z.enum(["left", "center", "right"]).default("center"),
+  }).strict(),
 ]);
+export const MAX_IMAGES = 30;
 const documentBaseSchema = z.object({
   title: text.min(1).max(300), subtitle: text.max(600).optional(),
   author: text.max(200).optional(),
@@ -61,6 +70,7 @@ function validateDocument(d: { blocks: z.infer<typeof blockSchema>[] }, ctx: z.R
       if (b.widths && b.widths.length !== b.headers.length) ctx.addIssue({ code: "custom", path: ["blocks", i, "widths"], message: "Widths must match the column count" });
     }
   }
+  if (d.blocks.filter((b) => b.type === "image").length > MAX_IMAGES) ctx.addIssue({ code: "custom", path: ["blocks"], message: `At most ${MAX_IMAGES} images per document` });
   if (JSON.stringify(d).length > 180000) ctx.addIssue({ code: "custom", message: "Document exceeds the 180,000-character budget" });
 }
 export const documentSchema = documentBaseSchema.superRefine(validateDocument);

@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { config } from "../src/config.js";
 import { Store } from "../src/store.js";
-import { DocumentService, fileStem } from "../src/service.js";
+import { DocumentService, fileStem, imageType } from "../src/service.js";
 import { Gate, run } from "../src/process.js";
 import { sample, testConfig } from "./helpers.js";
 
@@ -17,6 +17,7 @@ test("local config uses stable per-user folders, bundled tools and fonts when pr
   assert.equal(plain.dataDir, join(homedir(), ".local", "share", "doculizer"));
   assert.equal(plain.outputDir, join(homedir(), "Documents", "Doculizer"));
   assert.equal(plain.ttlMs, 168 * 3600000);
+  assert.equal(plain.imageDir, join(plain.dataDir, "images")); assert.equal(plain.vectorcraft, "vectorcraft-cli");
   assert.equal(config({ XDG_DATA_HOME: "/xdg" }, root, "linux").dataDir, resolve("/xdg/doculizer"));
   assert.equal(config({ LOCALAPPDATA: "/local-app-data" }, root, "win32").dataDir, resolve("/local-app-data/Doculizer"));
   assert.equal(config({}, root, "darwin").dataDir, join(homedir(), "Library", "Application Support", "Doculizer"));
@@ -24,10 +25,11 @@ test("local config uses stable per-user folders, bundled tools and fonts when pr
   assert.equal(custom.dataDir, resolve("data-here")); assert.equal(custom.outputDir, resolve("saved-here"));
 
   await mkdir(join(root, "tools")); await mkdir(join(root, "fonts"));
-  for (const tool of ["typst.exe", "wordcraft-cli.exe"]) await writeFile(join(root, "tools", tool), "");
+  for (const tool of ["typst.exe", "wordcraft-cli.exe", "vectorcraft-cli.exe"]) await writeFile(join(root, "tools", tool), "");
   const bundled = config({}, root, "win32");
   assert.equal(bundled.typst, join(root, "tools", "typst.exe")); assert.equal(bundled.wordcraft, join(root, "tools", "wordcraft-cli.exe"));
   assert.deepEqual(bundled.fontPaths, [join(root, "fonts")]);
+  assert.equal(bundled.vectorcraft, join(root, "tools", "vectorcraft-cli.exe"));
   assert.equal(config({}, root, "linux").typst, "typst", "a Windows binary is not used on another platform");
   assert.equal(config({ TYPST_BIN: "./elsewhere/typst" }, root, "win32").typst, resolve("elsewhere/typst"));
   assert.equal(config({ TYPST_BIN: "typst-nightly" }, root, "win32").typst, "typst-nightly");
@@ -72,6 +74,26 @@ test("saved files get portable names, never overwrite, and require the requested
     assert.deepEqual((await service.store.authorize(documentKey)).exports.editable?.file, "document-editable.docx");
     assert.deepEqual(service.view(record, documentKey).saveable_files, ["pdf", "docx_editable", "typst", "spec"]);
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+test("image files are read by absolute path, identified by content, and size-limited before any design work", async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
+  service.availableFonts = async () => { throw new Error("images are checked before rendering"); };
+  try {
+    const design = (path: string) => service.design({ ...sample(), blocks: [{ type: "image", path, alt: "Picture" }] });
+    await writeFile(join(dir, "notes.png"), "just text with a .png name");
+    await writeFile(join(dir, "huge.png"), ""); await truncate(join(dir, "huge.png"), 21 * 1024 * 1024);
+    await assert.rejects(design("relative/logo.png"), /must be absolute/);
+    await assert.rejects(design(join(dir, "missing.png")), /Cannot read image .*ENOENT/);
+    await assert.rejects(design(dir), /not a file/);
+    await assert.rejects(design(join(dir, "notes.png")), /Not a PNG, JPEG or SVG/);
+    await assert.rejects(design(join(dir, "huge.png")), /larger than 20 MB/);
+    assert.deepEqual((await readdir(dir)).sort(), ["huge.png", "notes.png"], "no design job was created");
+    assert.equal(imageType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0])), "png");
+    assert.equal(imageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), "jpg");
+    assert.equal(imageType(Buffer.from('<?xml version="1.0"?>\n<!-- made in VectorCraft -->\n<svg xmlns="http://www.w3.org/2000/svg"/>')), "svg");
+    assert.equal(imageType(Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from("<svg/>")])), "svg");
+    for (const other of ["<html><svg/></html>", "GIF89a", "<svgx/>", ""]) assert.equal(imageType(Buffer.from(other)), null, other);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 test("file names from titles cannot escape the folder or use reserved names", () => {
   assert.equal(fileStem("../../etc/passwd"), "etc passwd");

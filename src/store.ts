@@ -9,6 +9,7 @@ export interface ExportInfo { mode: "visual" | "editable"; file: string; warning
 export interface SavedDocument {
   id: string; keyHash: string; createdAt: number; expiresAt: number;
   spec: DocumentSpec; pages: number; exports: Partial<Record<"visual" | "editable", ExportInfo>>;
+  images?: string[]; // job-local copies of the image blocks' files, in block order
 }
 export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 export function equal(a: string, b: string): boolean {

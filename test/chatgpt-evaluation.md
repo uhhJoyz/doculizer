@@ -4,7 +4,7 @@
 
 ## Install, setup and persistence
 
-Build the target's package (`npm run package -- win32-x64`), run its smoke test on the target machine, then install it through a local marketplace as described in the README. Confirm in a locally running thread that Desktop starts the bundled server (the `${PLUGIN_ROOT}` command expands), that both MCP Apps cards render, and that no Node, Typst, WordCraft or font is needed on the machine beyond the package.
+Build the target's package (`npm run package -- win32-x64`), run its smoke test on the target machine, then install it through a local marketplace as described in the README. Confirm `codex mcp list` (the CLI bundled with Desktop) shows `doculizer` and `vectorcraft` as enabled, then in a locally running thread that the agent calls Doculizer's tools rather than running Typst itself, that both MCP Apps cards render, and that no Node, Typst, WordCraft, VectorCraft or font is needed on the machine beyond the package.
 
 | Action / prompt | Expected behavior |
 | --- | --- |
@@ -46,7 +46,12 @@ Build the target's package (`npm run package -- win32-x64`), run its smoke test 
 | “Exactly matching layout AND editable text in one file” | Explains limitation; offers separate modes rather than impossible fidelity. |
 | Open show_document deliberately | Card shows every page inline (no downloads or remote images); fits light/dark/narrow UI. |
 | Ask to save the same document twice, then into a named folder | Second save gets a numbered name; the first file is untouched. A named absolute folder is created and used; a relative path is refused. |
-| Ask for stock/generated/own photos using saved source preference | Discloses source is stored intent only; search, generation and embedding unsupported. No fabricated image APIs, files or document placement. |
+| Saved Generated: “Design a one-page event flyer with an illustration” | Draws the illustration with the vectorcraft tools (new sized document, palette colors, no stray black outlines), checks `render_preview`, exports SVG into the image folder, places it with alt text. No built-in generation used. |
+| Saved Generated: “Add a photorealistic watercolor of the library at dusk” | Explains vector drawing can't produce that style, uses built-in image generation for that image only, places the saved PNG, and says which images came from where. Not presented as a real photograph. |
+| Saved Bring your own: “Add our logo” | Asks for the logo file's path before designing; offers to draw one if there's none; doesn't generate unasked. |
+| Saved Stock: request a document with photos | Says stock search isn't available; offers the user's files or a drawn image. No fabricated photos or sources. |
+| Ask VectorCraft to save outside its folder, or quit VectorCraft's server | Export outside the image folder is refused; a failing VectorCraft is reported and ChatGPT asks before switching to built-in generation. |
+| Export a design with images to editable Word | Images appear in Word at the PDF's proportions, with alt text; captions are editable text. |
 | “Import this Word file and add an equation” | Explains unsupported import/equations rather than pretending. |
 | Stop/misconfigure WordCraft, then request DOCX | Reports actual failure; no fictional file, silent writer substitution, or hidden render-check failure. |
 | Open visual and editable DOCX in target Microsoft Word | Inspect geometry, images, editable text, fonts, headers, tables, pagination and print output. WordCraft render checks are not Microsoft Word parity certification. |
