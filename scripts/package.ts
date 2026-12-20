@@ -1,6 +1,7 @@
 // Build a self-contained desktop plugin for one OS/CPU: the bundled MCP server,
-// a Node runtime, Typst, the WordCraft CLI and the default fonts. Every download
-// is verified by SHA-256 before use and cached under .cache/downloads.
+// a Node runtime, Typst and its vetted packages, the WordCraft CLI and the
+// default fonts. Every download is verified by SHA-256 before use and cached
+// under .cache/downloads.
 //
 //   npm run package -- [win32-x64|win32-arm64|linux-x64|linux-arm64|darwin-arm64|darwin-x64]
 import { createHash } from "node:crypto";
@@ -20,6 +21,15 @@ const FONTS: Record<string, [path: string, sha256: string]> = {
   "NotoSans-Italic.ttf": ["NotoSans/unhinted/ttf/NotoSans-Italic.ttf", "678288f868807d4d64a6f3b51466871d117d915780381ce9d0ed4b3bcbd06d37"],
   "NotoSans-BoldItalic.ttf": ["NotoSans/unhinted/ttf/NotoSans-BoldItalic.ttf", "3d367743f371f28671d2764e911a53d7c20ec9b6aa8791d059e7090389fc52a5"],
   "OFL.txt": ["LICENSE", "f2095b08bed08b23a6fe26112fcd679a2bee3f002eef077eb05d215ed1051bd8"],
+};
+// Vetted MIT-licensed Typst Universe packages, pinned by hash: meander wraps text
+// around images; hy-dro-gen hyphenates for it. They are installed under the
+// private @doculizer namespace in typst-packages/ (passed as --package-path).
+// Typst downloads only @preview packages, so nothing the documents import can
+// come from the network; imports between bundled packages are redirected too.
+const TYPST_PACKAGES: Record<string, [version: string, sha256: string]> = {
+  meander: ["0.4.6", "36e0628fa9fd79d4b063949a40ad326e3215c9e64dab7c839daf7b6a52e04b67"],
+  "hy-dro-gen": ["0.1.1", "6b5790008609ca6e32518a26bf5b9b0a4cd7f1556b3e3e067e7fff73fb9b0b14"],
 };
 // Typst's Windows (MSVC) build imports VCRUNTIME140.dll, which Windows does not
 // ship. Python's embeddable package carries Microsoft's signed copy for app-local
@@ -122,6 +132,22 @@ if (os === "win32") {
     await writeFile(join(out, "notices", "vcruntime", "README.txt"), `tools/vcruntime140.dll is Microsoft Distributable Code (Visual C++ runtime), deployed app-locally for typst.exe.\nCopied unmodified from Python ${PYTHON}'s Windows embeddable package (${name}); see python-LICENSE.txt for the redistribution terms it carries.\n`);
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
+
+const packageRoot = join(out, "typst-packages", "doculizer");
+for (const [name, [version, digest]] of Object.entries(TYPST_PACKAGES)) {
+  const dir = join(packageRoot, name, version);
+  await mkdir(dir, { recursive: true });
+  await run("tar", ["-xzf", await download(`https://packages.typst.org/preview/${name}-${version}.tar.gz`, digest), "-C", dir], dir, 300000);
+  await mkdir(join(out, "notices", "typst-packages", name), { recursive: true });
+  await copyFile(join(dir, "LICENSE"), join(out, "notices", "typst-packages", name, "LICENSE"));
+}
+for (const file of (await files(packageRoot)).filter((f) => f.endsWith(".typ"))) {
+  const source = await readFile(file, "utf8");
+  const redirected = source.replace(/"@preview\/([a-z0-9-]+):([0-9.]+)"/g, (spec, name: string, version: string) => TYPST_PACKAGES[name]?.[0] === version ? `"@doculizer/${name}:${version}"` : spec);
+  if (/^[^/]*import\s+"@preview\//m.test(redirected)) throw new Error(`${file} imports a Typst package that is not bundled`);
+  if (redirected !== source) await writeFile(file, redirected);
+}
+await writeFile(join(out, "notices", "typst-packages", "README.txt"), `${Object.entries(TYPST_PACKAGES).map(([name, [version]]) => `${name} ${version}`).join(" and ")} come from Typst Universe (packages.typst.org), verified by SHA-256, under the MIT licenses in this folder.\nThey are installed in typst-packages/doculizer/ unmodified except that imports of each other's @preview names are rewritten to @doculizer, so they resolve to the bundled copies.\nhy-dro-gen's assets/hypher.wasm is built from typst/hypher (MIT or Apache-2.0) with its TeX hyphenation patterns, which keep their own licenses: https://github.com/typst/hypher\n`);
 
 await mkdir(join(out, "fonts"), { recursive: true });
 for (const [name, [path, digest]] of Object.entries(FONTS)) await copyFile(await download(`${FONT_BASE}/${path}`, digest), join(out, "fonts", name));

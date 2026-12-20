@@ -13,7 +13,7 @@ test("local config uses stable per-user folders, bundled tools and fonts when pr
   const root = await mkdtemp(join(tmpdir(), "doculizer-root-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const plain = config({}, root, "linux");
-  assert.equal(plain.typst, "typst"); assert.equal(plain.wordcraft, "wordcraft-cli"); assert.deepEqual(plain.fontPaths, []);
+  assert.equal(plain.typst, "typst"); assert.equal(plain.wordcraft, "wordcraft-cli"); assert.deepEqual(plain.fontPaths, []); assert.equal(plain.typstPackages, null);
   assert.equal(plain.dataDir, join(homedir(), ".local", "share", "doculizer"));
   assert.equal(plain.outputDir, join(homedir(), "Documents", "Doculizer"));
   assert.equal(plain.ttlMs, 168 * 3600000);
@@ -24,11 +24,12 @@ test("local config uses stable per-user folders, bundled tools and fonts when pr
   const custom = config({ DATA_DIR: "./data-here", DOCULIZER_OUTPUT_DIR: "./saved-here" }, root, "linux");
   assert.equal(custom.dataDir, resolve("data-here")); assert.equal(custom.outputDir, resolve("saved-here"));
 
-  await mkdir(join(root, "tools")); await mkdir(join(root, "fonts"));
+  await mkdir(join(root, "tools")); await mkdir(join(root, "fonts")); await mkdir(join(root, "typst-packages"));
   for (const tool of ["typst.exe", "wordcraft-cli.exe", "vectorcraft-cli.exe"]) await writeFile(join(root, "tools", tool), "");
   const bundled = config({}, root, "win32");
   assert.equal(bundled.typst, join(root, "tools", "typst.exe")); assert.equal(bundled.wordcraft, join(root, "tools", "wordcraft-cli.exe"));
-  assert.deepEqual(bundled.fontPaths, [join(root, "fonts")]);
+  assert.deepEqual(bundled.fontPaths, [join(root, "fonts")]); assert.equal(bundled.typstPackages, join(root, "typst-packages"));
+  assert.equal(config({ DOCULIZER_TYPST_PACKAGES: "./vetted" }, root, "linux").typstPackages, resolve("vetted"));
   assert.equal(bundled.vectorcraft, join(root, "tools", "vectorcraft-cli.exe"));
   assert.equal(config({}, root, "linux").typst, "typst", "a Windows binary is not used on another platform");
   assert.equal(config({ TYPST_BIN: "./elsewhere/typst" }, root, "win32").typst, resolve("elsewhere/typst"));
@@ -87,6 +88,8 @@ test("image files are read by absolute path, identified by content, and size-lim
     await assert.rejects(design(dir), /not a file/);
     await assert.rejects(design(join(dir, "notes.png")), /Not a PNG, JPEG or SVG/);
     await assert.rejects(design(join(dir, "huge.png")), /larger than 20 MB/);
+    const wrapped = { ...sample(), blocks: [{ type: "image", path: join(dir, "notes.png"), alt: "Picture", width_pct: 40, wrap: "left" }, { type: "paragraph", text: "Beside it" }] };
+    await assert.rejects(new DocumentService({ ...cfg, typstPackages: null }).design(wrapped), /Text wrap needs the Typst packages bundled with the plugin/);
     assert.deepEqual((await readdir(dir)).sort(), ["huge.png", "notes.png"], "no design job was created");
     assert.equal(imageType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0])), "png");
     assert.equal(imageType(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), "jpg");

@@ -12,8 +12,8 @@ Everything runs locally. The package bundles its MCP server, a Node.js runtime, 
 - A learned color vocabulary: whenever the user's meaning for a color word ("bright", "muted", "earthy"…) differs from ChatGPT's, the term, its meaning and matching hex examples are recorded and applied in later conversations.
 - Configurable font, size, line spacing, page size (A4 by default, US Letter for US/Canada users) and orientation, margins, author metadata, headers, footers and page numbers.
 - Rich-text paragraphs, three heading levels, lists, tables, callouts, quotes, dividers and page breaks. Text spans can be bold, italic, code, colored, linked, or subscript/superscript (Typst `sub`/`super`, Word `w:vertAlign`) for formulas, exponents, footnote markers and ordinals instead of Unicode look-alike characters.
-- Every page is checked before delivery: `design_document` returns page 1 and the page count, and `get_page_preview` returns any other page so ChatGPT can catch overflow, awkward breaks, stranded headings, image gaps and empty trailing pages.
-- Images: PNG, JPEG or SVG image blocks with alt text, captions, width and alignment. ChatGPT draws artwork with the bundled VectorCraft tools and falls back to its built-in image generation only for art styles vector drawing can't recreate.
+- Every page is checked before delivery: `design_document` returns page 1 and the page count, and `get_page_preview` returns any other page, or zooms into a region of one re-rendered up to 4x sharper, so ChatGPT can catch overflow, awkward breaks, stranded headings, image gaps and empty trailing pages, and read the details and lettering of placed images.
+- Images: PNG, JPEG or SVG image blocks with alt text, captions, width and alignment, or text wrap: a wrapped image sits on the left or right and the paragraphs and lists after it flow beside it, then continue full width below it, in the PDF and natively in Word. ChatGPT draws artwork with the bundled VectorCraft tools, falls back to its built-in image generation only for art styles vector drawing can't recreate, and runs every image through an image protocol: requested style, an aspect ratio for its purpose, zoomed composition and lettering checks, four checklist questions, placement beside its text.
 - Typst PDF, `.typ` source and JSON specification; an inline MCP Apps page-preview card.
 - Immutable designs, revisions by re-rendering a modified specification, and export of the **existing** design without rewriting its content.
 - Finished documents attached to the chat as a PDF plus an editable Word file (saved into the chat's `outputs` folder in ChatGPT Desktop, otherwise `Documents/Doculizer`), never overwriting existing files; bounded rendering and expiring internal design storage.
@@ -52,7 +52,11 @@ Color words mean different things to different people: one user's "bright" is pa
 
 ## Images
 
-A document can contain `image` blocks: an absolute `path` to a PNG, JPEG or SVG file, required `alt` text, an optional `caption`, `width_pct` of the text column (10–100, default 100) and `align`. The file type is identified from its content, not its name; each image may be at most 20 MB and 60 MB in total, with at most 30 images. The design copies each file, so later changes to the original don't alter it. Typst draws the images in the PDF; the editable Word export embeds each as a PNG rendered by Typst at its laid-out size, so SVG artwork keeps its proportions; the visual export contains them as part of the page images.
+A document can contain `image` blocks: an absolute `path` to a PNG, JPEG or SVG file, required `alt` text, an optional `caption`, `width_pct` of the text column (10–100, default 100), and either `align` or `wrap`. The file type is identified from its content, not its name; each image may be at most 20 MB and 60 MB in total, with at most 30 images. The design copies each file, so later changes to the original don't alter it. Typst draws the images in the PDF; the editable Word export embeds each as a PNG rendered by Typst at its laid-out size, so SVG artwork keeps its proportions; the visual export contains them as part of the page images.
+
+`wrap: "left"` or `"right"` (default `"none"`, with `width_pct` 20–60) puts the image on that side. The paragraphs and lists directly after it flow beside it, 12 pt away, and whatever doesn't fit continues full width below it; the next heading, table, callout, quote, divider, page break or image ends the wrap. In the PDF this is real text flow, not a two-column grid: the bisection of the [meander](https://typst.app/universe/package/meander) Typst package (MIT, bundled) splits the text, down to words and hyphenated syllables, into what fits beside the image and the rest. The image and the text beside it form one unbreakable block, so a wrapped image that doesn't fit on the page moves to the next one together with its text. No layout introspection is involved, so any number of wrapped images lays out in one pass. In the editable Word file the picture is anchored with square wrapping (`wp:anchor`, `wp:wrapSquare`) so Word wraps the same paragraphs natively; a captioned picture floats in a one-cell table (`w:tblpPr`) that keeps its caption as editable text below it. Line breaks beside the image may differ between Typst and Word. A wrapped image with no paragraph or list after it is simply placed on its side.
+
+The skill's image protocol ([reference/images.md](skills/document-design/reference/images.md)) has ChatGPT plan each image (purpose, the text it illustrates, the requested style applied to every image, an aspect ratio from a purpose table, never stretched), view it zoomed, check its composition (speech-bubble tails, arrows and labels, lettering, counts and layering), answer four questions (related to its text? proportions right? mistakable for something else? layered properly?), fix anything uncertain, place it beside its text with wrap where possible, check the placed page with zoomed previews, and report which images were drawn and which generated. There is no OCR in this version: lettering is read from zoomed previews.
 
 Where images come from follows the saved image source unless the user asks otherwise:
 
@@ -86,6 +90,7 @@ runtime/node[.exe]        Node.js 26.15.1
 tools/typst[.exe]         Typst 0.15.1
 tools/wordcraft-cli[.exe] WordCraft CLI 0.13.2
 tools/vectorcraft-cli[.exe] VectorCraft CLI 0.26.0 (contains its MCP server)
+typst-packages/doculizer/ Typst packages meander 0.4.6 (text wrap) and hy-dro-gen 0.1.1 (its hyphenation), MIT
 tools/vcruntime140.dll    Windows only: Visual C++ runtime that Typst's MSVC build needs
 fonts/                    Noto Sans (OFL)
 notices/                  upstream licenses, including every bundled npm package
@@ -93,7 +98,9 @@ notices/                  upstream licenses, including every bundled npm package
 
 Windows does not ship `vcruntime140.dll`, and without it `typst.exe` exits with `STATUS_DLL_NOT_FOUND` (0xC0000135). The packager deploys Microsoft's signed copy app-locally, taken unmodified from Python 3.14.11's Windows embeddable package. It is Microsoft Distributable Code; `notices/vcruntime/` records its origin and the redistribution terms it carries. Check those terms before distributing the Windows package publicly.
 
-Every download is verified by SHA-256 before use: Node against nodejs.org's published `SHASUMS256.txt`, Typst, WordCraft and VectorCraft against GitHub's release asset digests, and the fonts and Python package against hashes pinned in [`scripts/package.ts`](scripts/package.ts). Verified archives are cached in `.cache/downloads/`. Set `GITHUB_TOKEN` if GitHub API rate limits are hit. When the target matches the build machine, the bundled Typst, WordCraft and VectorCraft are run once to prove they work.
+Every download is verified by SHA-256 before use: Node against nodejs.org's published `SHASUMS256.txt`, Typst, WordCraft and VectorCraft against GitHub's release asset digests, and the fonts, Typst packages and Python package against hashes pinned in [`scripts/package.ts`](scripts/package.ts).
+
+Typst packages come from Typst Universe (packages.typst.org) and are installed under the private `@doculizer` namespace in the folder Doculizer passes to Typst as `--package-path`; Typst downloads only `@preview` packages, never that namespace. Their own `@preview` imports of each other are rewritten to `@doculizer`, and the build fails if any `.typ` file still imports a package that isn't bundled, so rendering never touches the network. `notices/typst-packages/` records their licenses and that rewrite. Verified archives are cached in `.cache/downloads/`. Set `GITHUB_TOKEN` if GitHub API rate limits are hit. When the target matches the build machine, the bundled Typst, WordCraft and VectorCraft are run once to prove they work.
 
 The package uses the Codex manifest layout that ChatGPT Desktop's own bundled plugins use: `.codex-plugin/plugin.json` points at `.mcp.json`, whose servers start through a shell with paths relative to the plugin root. Desktop (Codex runtime 0.179) ignores a portable root `mcp.json`: with one, the skills loaded but neither server was started. On Windows the generated `.mcp.json` is:
 
@@ -104,7 +111,7 @@ The package uses the Codex manifest layout that ChatGPT Desktop's own bundled pl
 
 macOS/Linux packages use `/bin/sh ./scripts/launch.sh` instead. The repository's root [`plugin.json`](plugin.json) stays the source for the manifest's name, version, onboarding skill and interface.
 
-Then smoke-test the built folder with its own runtime. This launches both servers exactly as `.mcp.json` tells Desktop to, checks the skill reference files shipped, draws and exports a banner with VectorCraft, and designs, previews page by page, exports and saves a real multi-page document containing it and a subscript/superscript paragraph, all in temporary folders:
+Then smoke-test the built folder with its own runtime. This launches both servers exactly as `.mcp.json` tells Desktop to, checks the skill reference files shipped, draws and exports a banner with VectorCraft, and designs, previews page by page (and zoomed), exports and saves a real multi-page document containing it, a copy with text wrapped around it and a subscript/superscript paragraph, all in temporary folders:
 
 ```sh
 build/doculizer-linux-x64/runtime/node build/smoke.mjs build/doculizer-linux-x64
@@ -150,11 +157,12 @@ Publishing a plugin with a local MCP server to OpenAI's public directory is limi
 | Images drawn by VectorCraft | `images` inside the data folder below; reported as `image_folder` by `get_design_options` | follows `DATA_DIR` |
 | Preferences, color terms, internal designs | Windows `%LOCALAPPDATA%\Doculizer`; macOS `~/Library/Application Support/Doculizer`; Linux `$XDG_DATA_HOME/doculizer` (default `~/.local/share/doculizer`) | `DATA_DIR` |
 | Typst / WordCraft / VectorCraft | Bundled `tools/`, else `typst` / `wordcraft-cli` / `vectorcraft-cli` on `PATH` | `TYPST_BIN`, `WORDCRAFT_BIN`, `VECTORCRAFT_BIN` |
+| Typst packages (text wrap) | Bundled `typst-packages/`; without it, wrapped images are refused | `DOCULIZER_TYPST_PACKAGES` |
 | Fonts | Bundled `fonts/` plus the user's installed fonts | — |
 
 Saved files use the document title as a portable file name (`Title.pdf`, `Title (visual).docx`, `Title (editable).docx`) and get a numbered suffix instead of overwriting. If Windows redirects Documents (for example to OneDrive), name the folder explicitly or set `DOCULIZER_OUTPUT_DIR`.
 
-Internal designs (PDF, page images, exports) are kept for 7 days for revisions and exports, then removed; saved files and preferences are never removed. Defaults: 20 pages, 300 blocks, 180,000 serialized characters, one page image per `design_document` or `get_page_preview` result, two concurrent render jobs, 60-second timeout per CLI invocation and 100 stored designs. Override with `DOCUMENT_TTL_HOURS`, `MAX_PAGES`, `MAX_DOCUMENTS`, `RENDER_DPI`, `MAX_CONCURRENT_JOBS` and `PROCESS_TIMEOUT_MS`. Documents are never uploaded anywhere; WordCraft's preferences/logging are disabled for rendering subprocesses.
+Internal designs (PDF, page images, exports) are kept for 7 days for revisions and exports, then removed; saved files and preferences are never removed. Defaults: 20 pages, 300 blocks, 180,000 serialized characters, one page image per `design_document` or `get_page_preview` result (zoomed previews at most 4x the preview resolution, 576 ppi, and 2000 pixels per side), two concurrent render jobs, 60-second timeout per CLI invocation and 100 stored designs. Override with `DOCUMENT_TTL_HOURS`, `MAX_PAGES`, `MAX_DOCUMENTS`, `RENDER_DPI`, `MAX_CONCURRENT_JOBS` and `PROCESS_TIMEOUT_MS`. Documents are never uploaded anywhere; WordCraft's preferences/logging are disabled for rendering subprocesses.
 
 ## Tools
 
@@ -166,7 +174,7 @@ Internal designs (PDF, page images, exports) are kept for 7 days for revisions a
 | `record_color_term` | Record what a color word means to the user whenever it differed from the agent's interpretation |
 | `get_design_options` | Saved defaults/output, recorded color terms, shared swatches, resolved default palette, image folder, fonts, blocks and export tradeoffs |
 | `design_document` | Render a validated specification with Typst; return `document_key`, `page_count` and a page-1 preview |
-| `get_page_preview` | Return one page of a design (`{ document_key, page }`) as an image plus `{ page, page_count }`, so every page is checked before delivery |
+| `get_page_preview` | Return one page of a design (`{ document_key, page, region?, scale? }`) as an image plus `{ page, page_count, page_width, page_height, crop, scale }`, so every page is checked before delivery. `region` crops to a rectangle in pixels of the full page image and `scale` (1–4) renders the page again sharper first; a position in the result is `crop + position / scale` on the page |
 | `get_document` | Retrieve a design's specification, exports and saveable files |
 | `export_docx` | Use WordCraft to export an existing design as `visual` or `editable` |
 | `save_files` | Copy the delivered PDF/DOCX (and optionally `.typ`/spec) to the chat's outputs folder or another folder; returns absolute paths for the reply's download links |
@@ -190,12 +198,12 @@ ChatGPT writes the content and chooses a structured layout. The server makes no 
 npm run check                     # type-check
 npm test                          # unit and MCP tests
 npm run package -- linux-x64      # bundled tools for the integration tests
-TYPST_BIN=build/doculizer-linux-x64/tools/typst WORDCRAFT_BIN=build/doculizer-linux-x64/tools/wordcraft-cli npm run test:integration
+TYPST_BIN=build/doculizer-linux-x64/tools/typst WORDCRAFT_BIN=build/doculizer-linux-x64/tools/wordcraft-cli DOCULIZER_TYPST_PACKAGES=build/doculizer-linux-x64/typst-packages npm run test:integration
 npm run demo                      # writes a sample proposal and both Word exports to output/
 npx @modelcontextprotocol/inspector npx tsx src/index.ts   # interactive tool testing
 ```
 
-The regular suite covers schema validation, local configuration and bundled-tool discovery, preference and color-term persistence/errors/private writes, swatch invariants, setup bridge/save behavior, legible default palettes, explicit overrides, text escaping, subscript/superscript spans in Typst and WordCraft's native model, UTF-8 run lengths, document capabilities, safe file names and non-overwriting saves, image validation (absolute paths, content sniffing, size limits) and rendering, MCP tool calls including page-preview bounds, both widgets, and that every relative link in the skills resolves and every skill reference file is linked. The integration suite generates real PDFs/DOCX, inspects OOXML (including `w:vertAlign`), verifies multipage/landscape and saved dark-palette exports, places real SVG and PNG images in the PDF and both Word modes, exercises renderer failures, and drives the real stdio server, previewing each page of a two-page design. CI runs both on Ubuntu, using the packaged Linux tools.
+The regular suite covers schema validation, local configuration and bundled-tool discovery, preference and color-term persistence/errors/private writes, swatch invariants, setup bridge/save behavior, legible default palettes, explicit overrides, text escaping, subscript/superscript spans in Typst and WordCraft's native model, UTF-8 run lengths, document capabilities, safe file names and non-overwriting saves, image validation (absolute paths, content sniffing, size limits) and rendering, wrapped images (wrap values, width bounds, which blocks wrap, meander in Typst, anchored and floating pictures in WordCraft's native model), MCP tool calls including page-preview bounds and zoomed crops, both widgets, and that every relative link in the skills resolves and every skill reference file is linked. The integration suite generates real PDFs/DOCX, inspects OOXML (including `w:vertAlign`), verifies multipage/landscape and saved dark-palette exports, places real SVG and PNG images in the PDF and both Word modes, measures a wrapped image's page (text fills the column beside it to its bottom and continues right below it) and its Word floats (`wp:anchor` with `wp:wrapSquare`, a captioned `w:tblpPr` table), exercises renderer failures, and drives the real stdio server, previewing each page of a two-page design and a zoomed crop. CI runs both on Ubuntu, using the packaged Linux tools.
 
 For visual exports, every page must have the same raster dimensions, ≤1% normalized mean RGB error overall and ≤6% on the union of foreground pixels. The foreground check avoids approving mostly-white pages with missing text. Those thresholds check WordCraft rendering only, not all Word implementations.
 
@@ -207,6 +215,7 @@ See [`test/chatgpt-evaluation.md`](test/chatgpt-evaluation.md) for **Desktop** i
 - The skill dependency format for a bundled stdio server (`agents/openai.yaml` names the server without a URL).
 - That the agent opens the document-design skill's `reference/*.md` files on demand from the installed plugin folder (they ship beside `SKILL.md`).
 - That ChatGPT's built-in image generation in a local thread leaves a file the agent can pass as an image `path`.
+- Wrapped images in Microsoft Word: the floating pictures and tables are checked in WordCraft's renderer and OOXML only.
 - macOS builds: Gatekeeper may quarantine the bundled binaries when copied from another machine.
 
 ## References

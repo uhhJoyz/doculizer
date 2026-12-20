@@ -9,6 +9,7 @@ export const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), ".."
 
 export interface Config {
   dataDir: string; imageDir: string; outputDir: string; typst: string; wordcraft: string; vectorcraft: string; fontPaths: string[];
+  typstPackages: string | null;
   ttlMs: number; maxDocuments: number; maxPages: number; dpi: number;
   concurrency: number; timeoutMs: number;
 }
@@ -31,7 +32,7 @@ export function config(env: NodeJS.ProcessEnv = process.env, root = packageRoot,
     const bundled = join(root, "tools", name + exe);
     return existsSync(bundled) ? bundled : name;
   };
-  const fonts = join(root, "fonts"), dataDir = resolve(env.DATA_DIR || defaultDataDir(env, platform, home));
+  const fonts = join(root, "fonts"), packages = join(root, "typst-packages"), dataDir = resolve(env.DATA_DIR || defaultDataDir(env, platform, home));
   return {
     // VectorCraft may read and write only the image folder; documents may place images from anywhere.
     dataDir, imageDir: join(dataDir, "images"),
@@ -39,6 +40,8 @@ export function config(env: NodeJS.ProcessEnv = process.env, root = packageRoot,
     typst: binary(env.TYPST_BIN, "typst"), wordcraft: binary(env.WORDCRAFT_BIN, "wordcraft-cli"),
     vectorcraft: binary(env.VECTORCRAFT_BIN, "vectorcraft-cli"),
     fontPaths: existsSync(fonts) ? [fonts] : [],
+    // Vetted Typst packages bundled with the plugin; Typst never downloads any.
+    typstPackages: env.DOCULIZER_TYPST_PACKAGES ? resolve(env.DOCULIZER_TYPST_PACKAGES) : existsSync(packages) ? packages : null,
     ttlMs: integer("DOCUMENT_TTL_HOURS", 168, 1, 720) * 3600000,
     maxDocuments: integer("MAX_DOCUMENTS", 100, 1, 10000), maxPages: integer("MAX_PAGES", 20, 1, 50),
     dpi: integer("RENDER_DPI", 144, 72, 300), concurrency: integer("MAX_CONCURRENT_JOBS", 2, 1, 8),

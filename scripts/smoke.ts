@@ -1,6 +1,7 @@
 // End-to-end check of a built plugin folder: launch both of its servers exactly
 // as its .mcp.json tells ChatGPT Desktop to, draw artwork with VectorCraft, then design, export,
-// preview and save a real document that contains it. Uses temporary data and
+// preview (and zoom into) and save a real document that contains it, once with text wrapped
+// around it. Uses temporary data and
 // output folders; the user's own files are untouched.
 //
 //   <plugin>/runtime/node build/smoke.mjs <plugin>
@@ -64,7 +65,9 @@ try {
   step("VectorCraft drew and exported a banner SVG");
 
   const formula = { type: "paragraph", text: [{ text: "Air quality target: CO" }, { text: "2", script: "sub" }, { text: " below 800 ppm, 10" }, { text: "3", script: "super" }, { text: " visitors a day." }] };
-  const document = { ...proposal, blocks: [proposal.blocks[0], { type: "image", path: banner, alt: "Library banner", caption: "Drawn in VectorCraft", width_pct: 50 }, formula, ...proposal.blocks.slice(1)] };
+  // The formula and the proposal's first paragraph wrap beside the second copy (the bundled meander package).
+  const wrapped = { type: "image", path: banner, alt: "Library mark beside the summary", width_pct: 30, wrap: "left" };
+  const document = { ...proposal, blocks: [proposal.blocks[0], { type: "image", path: banner, alt: "Library banner", caption: "Drawn in VectorCraft", width_pct: 50 }, wrapped, formula, ...proposal.blocks.slice(1)] };
   const designed = await call(docs, "design_document", { document });
   const key = designed.structuredContent.document_key as string, pages = designed.structuredContent.page_count as number;
   check(pages >= 2, "proposal should be at least two pages");
@@ -73,7 +76,10 @@ try {
     const shownPage = await call(docs, "get_page_preview", { document_key: key, page });
     check(shownPage.structuredContent.page === page && shownPage.content.some((c) => c.type === "image"), `page ${page} preview missing`);
   }
-  step(`designed ${pages}-page proposal with the banner, using Typst; previewed every page`);
+  const zoom = await call(docs, "get_page_preview", { document_key: key, page: 1, region: { x: 0, y: 0, width: 300, height: 200 }, scale: 2 });
+  const zoomed = zoom.content.find((c) => c.type === "image") as { data: string } | undefined;
+  check(zoomed && Buffer.from(zoomed.data, "base64").readUInt32BE(16) === 600 && zoom.structuredContent.scale === 2, `zoomed preview is wrong: ${JSON.stringify(zoom.structuredContent)}`);
+  step(`designed ${pages}-page proposal with the banner and a text-wrapped image, using Typst; previewed every page and zoomed in`);
   const visual = (await call(docs, "export_docx", { document_key: key, mode: "visual" })).structuredContent.export;
   check(new RegExp(`All ${pages} pages checked`).test(visual.verification), visual.verification);
   step(`visual Word export: ${visual.verification}`);
@@ -85,6 +91,7 @@ try {
   check(Object.keys(editable).some((k) => k.startsWith("word/media/")), "editable DOCX should contain the banner");
   const xml = strFromU8(editable["word/document.xml"]!);
   check(xml.includes('<w:vertAlign w:val="subscript"/>') && xml.includes('<w:vertAlign w:val="superscript"/>'), "editable DOCX should keep subscript and superscript");
+  check(/<wp:anchor [^>]*>(?:(?!<\/wp:anchor>).)*<wp:wrapSquare wrapText="right"\/>/s.test(xml), "editable DOCX should wrap text around the anchored image");
   const again = (await call(docs, "save_files", { document_key: key, files: ["pdf"] })).structuredContent.saved[0].path as string;
   check(again !== saved[0]!.path && again.includes("(2)"), `second save should not overwrite: ${again}`);
   step(`saved: ${saved.map((s) => s.path).join(", ")}`);

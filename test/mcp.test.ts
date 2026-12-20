@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { PNG } from "pngjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "../src/mcp.js";
@@ -27,6 +28,7 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     const pageTool = tools.tools.find((t) => t.name === "get_page_preview")!;
     assert.deepEqual(pageTool.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
     assert.deepEqual(pageTool.inputSchema.required, ["page"], "document_key is one of the alternative page sources");
+    assert.deepEqual(pageTool.outputSchema?.required?.sort(), ["crop", "page", "page_count", "page_height", "page_width", "scale"]);
     assert.match(tools.tools.find((t) => t.name === "design_document")!.description!, /page_count[\s\S]*get_page_preview/);
     assert.equal(tools.tools.find((t) => t.name === "design_document")?.annotations?.readOnlyHint, false);
     const exportTool = tools.tools.find((t) => t.name === "export_docx")!;
@@ -51,7 +53,13 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     const { record, documentKey } = await service.store.create(sample()); record.pages = 2; await service.store.save(record);
     const dir = service.store.dir(record.id);
     await writeFile(join(dir, "document.pdf"), "test-pdf");
-    for (const page of [1, 2]) await writeFile(join(dir, `page-${page}.png`), `png-${page}`);
+    // 600x800 page images whose pixels encode their own position, so crops are checkable.
+    const pages = [1, 2].map((page) => {
+      const png = new PNG({ width: 600, height: 800 });
+      for (let y = 0; y < 800; y++) for (let x = 0; x < 600; x++) png.data.set([x % 256, y % 256, page, 255], (y * 600 + x) * 4);
+      return PNG.sync.write(png);
+    });
+    for (const page of [1, 2]) await writeFile(join(dir, `page-${page}.png`), pages[page - 1]!);
     const doc = (await client.callTool({ name: "get_document", arguments: { document_key: documentKey } })).structuredContent as Record<string, unknown>;
     assert.equal(doc.title, "Project brief"); assert.deepEqual(doc.saveable_files, ["pdf", "typst", "spec"]);
     assert.ok(!JSON.stringify(doc).includes("_url"), "no download links in a local server");
@@ -62,18 +70,32 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     assert.deepEqual(saved, { saved: [{ file: "pdf", path: join(cfg.outputDir, "Project brief.pdf") }] });
     assert.equal(await readFile(saved.saved[0]!.path, "utf8"), "test-pdf");
     const shown = await client.callTool({ name: "show_document", arguments: { document_key: documentKey } });
-    const previews = ["png-1", "png-2"].map((data) => `data:image/png;base64,${Buffer.from(data).toString("base64")}`);
+    const previews = pages.map((data) => `data:image/png;base64,${data.toString("base64")}`);
     assert.deepEqual(shown._meta, { "doculizer/previews": previews });
     assert.ok(!JSON.stringify(shown.content).includes("base64"), "page images stay out of the model's view");
 
     const page = await client.callTool({ name: "get_page_preview", arguments: { document_key: documentKey, page: 2 } });
-    assert.deepEqual(page.structuredContent, { page: 2, page_count: 2 });
-    assert.deepEqual((page.content as { type: string }[])[1], { type: "image", mimeType: "image/png", data: Buffer.from("png-2").toString("base64") });
+    assert.deepEqual(page.structuredContent, { page: 2, page_count: 2, page_width: 600, page_height: 800, crop: { x: 0, y: 0, width: 600, height: 800 }, scale: 1 });
+    assert.deepEqual((page.content as { type: string }[])[1], { type: "image", mimeType: "image/png", data: pages[1]!.toString("base64") });
+    const zoom = await client.callTool({ name: "get_page_preview", arguments: { document_key: documentKey, page: 2, region: { x: 590, y: 700, width: 10, height: 100 } } });
+    assert.deepEqual(zoom.structuredContent, { page: 2, page_count: 2, page_width: 600, page_height: 800, crop: { x: 590, y: 700, width: 10, height: 100 }, scale: 1 });
+    const crop = PNG.sync.read(Buffer.from((zoom.content as { data?: string }[])[1]!.data!, "base64"));
+    assert.deepEqual([crop.width, crop.height], [10, 100]);
+    assert.deepEqual([...crop.data.subarray(0, 4)], [590 % 256, 700 % 256, 2, 255], "top-left pixel is page pixel (590, 700)");
+    assert.deepEqual([...crop.data.subarray(crop.data.length - 4)], [599 % 256, 799 % 256, 2, 255]);
     for (const [args, message] of [
       [{ document_key: documentKey, page: 3 }, /Page 3 does not exist: this design has 2 page/],
       [{ document_key: documentKey, page: 0 }, /page/], [{ document_key: documentKey, page: 1.5 }, /page/],
       [{ document_key: documentKey, page: cfg.maxPages + 1 }, /page/],
       [{ page: 1 }, /document_key/], [{ document_key: `${"a".repeat(32)}.${"b".repeat(64)}`, page: 1 }, /Unknown or expired/],
+      [{ document_key: documentKey, page: 1, region: { x: 591, y: 0, width: 10, height: 10 } }, /within the page image, which is 600x800 pixels/],
+      [{ document_key: documentKey, page: 1, region: { x: 0, y: 795, width: 10, height: 10 } }, /within the page image/],
+      [{ document_key: documentKey, page: 1, region: { x: -1, y: 0, width: 10, height: 10 } }, /region/],
+      [{ document_key: documentKey, page: 1, region: { x: 0, y: 0, width: 4, height: 10 } }, /region/],
+      [{ document_key: documentKey, page: 1, region: { x: 0, y: 0, width: 10, height: 10, unit: "pt" } }, /region/],
+      [{ document_key: documentKey, page: 1, scale: 4.5 }, /scale/], [{ document_key: documentKey, page: 1, scale: 0.5 }, /scale/],
+      [{ document_key: documentKey, page: 1, region: { x: 0, y: 0, width: 501, height: 100 }, scale: 4 }, /at most 2000 pixels per side; this one would be 2004x400/],
+      [{ document_key: documentKey, page: 1, scale: 3 }, /at most 2000 pixels per side/],
     ] as const) {
       const reply = await client.callTool({ name: "get_page_preview", arguments: args });
       assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
@@ -83,7 +105,8 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     const design = designed.structuredContent as Record<string, unknown>;
     assert.equal(design.page_count, 2);
     assert.match(String(design.preview), /^Page 1 of 2 shown\. Before delivering, check page 2 with get_page_preview/);
-    assert.equal((designed.content as { data?: string }[])[1]!.data, Buffer.from("png-1").toString("base64"));
+    assert.equal((designed.content as { data?: string }[])[1]!.data, pages[0]!.toString("base64"));
+    await assert.rejects(new DocumentService({ ...cfg, dpi: 300 }).pagePreview(record, 1, undefined, 2), /scale can be at most 1.92/);
   } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 

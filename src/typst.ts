@@ -1,7 +1,13 @@
-import { dimensions, resolvePalette, spans, tableHeaderText, type DocumentSpec, type RichText } from "./model.js";
+import { dimensions, resolvePalette, spans, tableHeaderText, WRAP_GAP, wrappedBlocks, type Block, type DocumentSpec, type RichText } from "./model.js";
 
 // User text is ALWAYS a quoted string, never Typst markup or code.
 export const quote = (s: string) => JSON.stringify(s).replace(/\u2028/g, "\\u{2028}").replace(/\u2029/g, "\\u{2029}");
+// Text wrap uses meander, vendored into the bundled package directory under a
+// private namespace that Typst never tries to download (see scripts/package.ts).
+export const MEANDER = "@doculizer/meander:0.4.6";
+// Paragraph spacing, which also separates the items of a list.
+const PAR_SPACING = 8;
+const pt = (n: number) => `${+n.toFixed(3)}pt`;
 function rich(t: RichText, d: DocumentSpec): string {
   const p = resolvePalette(d);
   return spans(t).map((s) => {
@@ -15,6 +21,16 @@ function rich(t: RichText, d: DocumentSpec): string {
     return content;
   }).join(" + ");
 }
+// Items are code expressions: in markup, `[#a + b]` would show "+ b" as text.
+const list = (b: Extract<Block, { type: "list" }>, d: DocumentSpec, spacing = "") => `${b.ordered ? "enum" : "list"}(tight: false, ${spacing}${b.items.map((t) => rich(t, d)).join(", ")})`;
+// Paragraphs and lists beside a wrapped image: bare par/list elements, which
+// meander can split between the space beside the image and the full width below.
+function flowing(b: Block, d: DocumentSpec): string {
+  if (b.type === "list") return list(b, d, `spacing: ${PAR_SPACING}pt, `);
+  if (b.type !== "paragraph") throw new Error(`A ${b.type} block cannot wrap beside an image`);
+  const par = b.align === "justify" ? `par(justify: true, ${rich(b.text, d)})` : `par(${rich(b.text, d)})`;
+  return b.align && b.align !== "justify" ? `align(${b.align}, ${par})` : par;
+}
 // `images` names the job-local copy of each image block's file, in block order.
 export function makeTypst(d: DocumentSpec, images: string[] = []): string {
   const p = resolvePalette(d), { w, h } = dimensions(d), size = d.typography.size_pt;
@@ -25,7 +41,7 @@ export function makeTypst(d: DocumentSpec, images: string[] = []): string {
     ` header: align(left, text(size: 8pt, fill: rgb(${quote(p.muted)}), ${quote(d.header ?? "")})),`,
     ` footer: context { text(size: 8pt, fill: rgb(${quote(p.muted)}), grid(columns: (1fr, auto), text(${quote(d.footer ?? "")}), ${d.page_numbers ? 'counter(page).display("1")' : '[]'})) })`,
     `#set text(font: ${quote(d.typography.font)}, size: ${size}pt, fill: rgb(${quote(p.text)}), top-edge: "ascender", bottom-edge: "descender")`,
-    `#set par(leading: ${(d.typography.line_height - 1) * size}pt, spacing: 8pt)`,
+    `#set par(leading: ${(d.typography.line_height - 1) * size}pt, spacing: ${PAR_SPACING}pt)`,
     `#set heading(numbering: none)`,
     `#show heading.where(level: 1): set text(size: ${size * 1.65}pt, weight: "bold", fill: rgb(${quote(p.primary)}))`,
     `#show heading.where(level: 2): set text(size: ${size * 1.3}pt, weight: "bold", fill: rgb(${quote(p.primary)}))`,
@@ -33,13 +49,15 @@ export function makeTypst(d: DocumentSpec, images: string[] = []): string {
     `#show link: set text(fill: rgb(${quote(p.accent)}))`,
     `#block(below: 6pt, text(size: ${size * 2.5}pt, weight: "bold", fill: rgb(${quote(p.primary)}), ${quote(d.title)}))`,
   ];
+  if (d.blocks.some((_, i) => wrappedBlocks(d.blocks, i))) lines.splice(1, 0, `#import ${quote(MEANDER)}`);
   if (d.subtitle) lines.push(`#block(below: 14pt, text(size: ${size * 1.15}pt, fill: rgb(${quote(p.muted)}), ${quote(d.subtitle)}))`);
   let image = 0;
-  for (const b of d.blocks) {
+  for (let i = 0; i < d.blocks.length; i++) {
+    const b = d.blocks[i]!;
     switch (b.type) {
       case "heading": lines.push(`#heading(level: ${b.level}, ${rich(b.text, d)})`); break;
       case "paragraph": lines.push(b.align === "justify" ? `#block({ set par(justify: true); ${rich(b.text, d)} })` : `#block(${b.align ? `align(${b.align}, ` : ""}${rich(b.text, d)}${b.align ? ")" : ""})`); break;
-      case "list": lines.push(`#${b.ordered ? "enum" : "list"}(tight: false, ${b.items.map((t) => `[ #${rich(t, d)} ]`).join(", ")})`); break;
+      case "list": lines.push(`#${list(b, d)}`); break;
       case "table": {
         const widths = b.widths ?? b.headers.map(() => 1);
         const cells = b.rows.flat().map((t) => `text(${quote(t)})`).join(",\n");
@@ -54,7 +72,33 @@ export function makeTypst(d: DocumentSpec, images: string[] = []): string {
         const file = images[image++];
         if (!file) throw new Error("Missing image file for an image block");
         const caption = b.caption ? `; v(4pt); text(size: ${size * 0.85}pt, fill: rgb(${quote(p.muted)}), ${quote(b.caption)})` : "";
-        lines.push(`#block(width: 100%, breakable: false, align(${b.align}, { image(${quote(file)}, width: ${b.width_pct}%, alt: ${quote(b.alt)})${caption} }))`);
+        const wrapped = wrappedBlocks(d.blocks, i);
+        if (!wrapped) {
+          // A wrapped image with no paragraph or list after it just sits on its side.
+          const side = b.wrap === "left" || b.wrap === "right" ? b.wrap : b.align;
+          lines.push(`#block(width: 100%, breakable: false, align(${side}, { image(${quote(file)}, width: ${b.width_pct}%, alt: ${quote(b.alt)})${caption} }))`);
+          break;
+        }
+        // Real wrap, without introspection so any number of wrapped images lay out
+        // in one pass: meander's bisection splits the following paragraphs and
+        // lists into what fits beside the image and the rest, which continues full
+        // width below it. The image and the text beside it form one unbreakable
+        // block, so Typst moves them to the next page together when they don't fit.
+        // As in meander's own layouts, a last line may reach 0.5em below the image
+        // rather than leave a line-high gap above the text that continues below.
+        const column = w - 2 * d.page.margin_pt, width = column * b.width_pct / 100, side = column - width - WRAP_GAP;
+        const flow = d.blocks.slice(i + 1, i + 1 + wrapped).map((x) => flowing(x, d)).join("; ");
+        lines.push(
+          `#context {`,
+          `  let picture = block(width: ${pt(width)}, { image(${quote(file)}, width: 100%, alt: ${quote(b.alt)})${caption} })`,
+          `  let (beside, below) = meander.internals.fill-box((width: ${pt(side)}, height: (measure(picture).height + 0.5em).to-absolute()), { set par(spacing: 1.2em); ${flow} }, size: (width: ${pt(column)}, height: ${pt(h - 2 * d.page.margin_pt)}))`,
+          b.wrap === "left"
+            ? `  block(breakable: false, grid(columns: (${pt(width)}, ${WRAP_GAP}pt, ${pt(side)}), picture, [], beside))`
+            : `  block(breakable: false, grid(columns: (${pt(side)}, ${WRAP_GAP}pt, ${pt(width)}), beside, [], picture))`,
+          `  below`,
+          `}`,
+        );
+        i += wrapped;
         break;
       }
     }

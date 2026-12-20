@@ -80,7 +80,7 @@ test("visual pixel check rejects dimension mismatches and missing content even o
 });
 test("the stdio server creates a real design, exports it and saves the DOCX to the user's folder", { skip: !enabled, timeout: 180000 }, async () => {
   const cfg = await testConfig(), client = new Client({ name: "cli-integration", version: "1.0.0" });
-  const env = { ...process.env as Record<string, string>, DATA_DIR: cfg.dataDir, DOCULIZER_OUTPUT_DIR: cfg.outputDir, TYPST_BIN: cfg.typst, WORDCRAFT_BIN: cfg.wordcraft };
+  const env = { ...process.env as Record<string, string>, DATA_DIR: cfg.dataDir, DOCULIZER_OUTPUT_DIR: cfg.outputDir, TYPST_BIN: cfg.typst, WORDCRAFT_BIN: cfg.wordcraft, ...cfg.typstPackages ? { DOCULIZER_TYPST_PACKAGES: cfg.typstPackages } : {} };
   try {
     await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", "tsx", "src/index.ts"], env, stderr: "ignore" }));
     const designed = await client.callTool({ name: "design_document", arguments: { document: { title: "Stdio transport proof", blocks: [{ type: "paragraph", text: "A real Typst document from an MCP request." }, { type: "page_break" }, { type: "paragraph", text: "Page two." }] } } });
@@ -90,9 +90,18 @@ test("the stdio server creates a real design, exports it and saves the DOCX to t
     const pngs = (reply: Record<string, unknown>) => (reply.content as { type: string; data?: string }[]).filter((c) => c.type === "image").map((c) => PNG.sync.read(Buffer.from(c.data!, "base64")));
     assert.equal(pngs(designed).length, 1);
     const second = await client.callTool({ name: "get_page_preview", arguments: { document_key: design.document_key, page: 2 } });
-    assert.deepEqual(second.structuredContent, { page: 2, page_count: 2 });
     const [page2] = pngs(second);
+    assert.deepEqual(second.structuredContent, { page: 2, page_count: 2, page_width: page2!.width, page_height: page2!.height, crop: { x: 0, y: 0, width: page2!.width, height: page2!.height }, scale: 1 });
     assert.ok(Math.abs(page2!.width - 595.276 / 72 * cfg.dpi) <= 1, "A4 page rendered at the configured DPI");
+    // Zoom: the page is rendered again at twice the resolution, then cropped.
+    const region = { x: 100, y: 90, width: 300, height: 60 };
+    const zoomed = await client.callTool({ name: "get_page_preview", arguments: { document_key: design.document_key, page: 1, region, scale: 2 } });
+    assert.notEqual(zoomed.isError, true, JSON.stringify(zoomed.content));
+    assert.deepEqual((zoomed.structuredContent as Record<string, unknown>).crop, region);
+    const [zoom] = pngs(zoomed);
+    assert.deepEqual([zoom!.width, zoom!.height], [600, 120]);
+    const ink = (png: PNG) => { let n = 0; for (let i = 0; i < png.data.length; i += 4) if (png.data[i]! + png.data[i + 1]! + png.data[i + 2]! < 300) n++; return n; };
+    assert.ok(ink(zoom!) > 1000, "the zoomed crop shows the title's lettering");
     assert.equal((await client.callTool({ name: "get_page_preview", arguments: { document_key: design.document_key, page: 3 } })).isError, true);
     const exported = await client.callTool({ name: "export_docx", arguments: { document_key: design.document_key, mode: "visual" } });
     assert.notEqual(exported.isError, true);
@@ -160,5 +169,45 @@ test("SVG and PNG images are copied into the design, drawn by Typst and placed i
     const [banner, red] = [...xml.matchAll(/<wp:extent cx="(\d+)" cy="(\d+)"/g)].map((m) => Number(m[1]) / Number(m[2]));
     assert.ok(Math.abs(banner! - 3) < 0.05, `banner keeps its 3:1 aspect ratio (${banner})`);
     assert.ok(Math.abs(red! - 2) < 0.05, `PNG keeps its 2:1 aspect ratio (${red})`);
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("wrapped images: PDF text flows beside the image then full width below it; Word wraps an anchored picture and a floating captioned one", { skip: !enabled, timeout: 180000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  await service.init();
+  try {
+    const svg = join(cfg.dataDir, "panel.svg");
+    await writeFile(svg, '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="400" viewBox="0 0 300 400"><rect width="300" height="400" fill="#087E8B"/></svg>');
+    const prose = (n: number) => "Reading rooms stay open late so neighbours can study, meet and borrow. ".repeat(n).trim();
+    const { record, documentKey } = await service.design({ title: "Wrapped images", blocks: [
+      { type: "image", path: svg, alt: "Teal panel", width_pct: 35, wrap: "left" },
+      { type: "paragraph", text: prose(5) }, { type: "list", items: [prose(1), prose(2)] }, { type: "paragraph", text: prose(12), align: "justify" },
+      { type: "heading", level: 2, text: "Captioned" },
+      { type: "image", path: svg, alt: "Teal panel again", caption: "Caption stays with its picture", width_pct: 25, wrap: "right" },
+      { type: "paragraph", text: prose(8) },
+    ] });
+    const page = PNG.sync.read(await readFile(join(service.store.dir(record.id), "page-1.png")));
+    const at = (x: number, y: number) => page.data.subarray((y * page.width + x) * 4, (y * page.width + x) * 4 + 3);
+    const teal = (x: number, y: number) => { const [r, g, b] = at(x, y); return Math.abs(r! - 8) < 8 && Math.abs(g! - 126) < 8 && Math.abs(b! - 139) < 8; };
+    const ink = (x: number, y: number) => { const [r, g, b] = at(x, y); return r! + g! + b! < 300; };
+    // The left image's bounding box, from its teal pixels in the left half of the page.
+    let top = Infinity, bottom = -1, left = Infinity, right = -1;
+    for (let y = 0; y < page.height; y++) for (let x = 0; x < page.width / 2; x++) if (teal(x, y)) { top = Math.min(top, y); bottom = Math.max(bottom, y); left = Math.min(left, x); right = Math.max(right, x); }
+    const px = cfg.dpi / 72, columnRight = Math.round(page.width - 54 * px);
+    assert.ok(bottom > top && Math.abs(left - 54 * px) <= 2, `image sits at the left margin (${left})`);
+    const inkRow = (y: number, from: number, to: number) => { for (let x = from; x < to; x++) if (ink(x, y)) return true; return false; };
+    const beside = (y: number) => inkRow(y, right + Math.round(12 * px), columnRight);
+    const rows = Array.from({ length: bottom - top + 1 }, (_, i) => beside(top + i));
+    assert.ok(rows.filter(Boolean).length > rows.length * 0.5, "text fills the column beside the image");
+    assert.ok(rows.slice(-Math.round(rows.length * 0.15)).some(Boolean), "text runs beside the image down to its bottom");
+    let below = bottom + 1;
+    while (below < page.height && !inkRow(below, left, right)) below++;
+    assert.ok(below - bottom < 25 * px, `text continues full width right below the image (gap ${((below - bottom) / px).toFixed(1)}pt)`);
+
+    const { info } = await service.export(documentKey, "editable");
+    const xml = strFromU8(unzipSync(await readFile(join(service.store.dir(record.id), info.file)))["word/document.xml"]!);
+    assert.match(xml, /<wp:anchor [^>]*>(?:(?!<\/wp:anchor>).)*<wp:wrapSquare wrapText="right"\/>(?:(?!<\/wp:anchor>).)*descr="Teal panel"/s, "square-wrapped picture anchored on the left");
+    assert.match(xml, /<w:tblpPr [^>]*w:tblpXSpec="right"[^>]*\/>(?:(?!<\/w:tbl>).)*descr="Teal panel again"(?:(?!<\/w:tbl>).)*Caption stays with its picture/s, "captioned picture floats right in a table with its caption");
+    assert.ok(xml.indexOf("Caption stays with its picture") < xml.lastIndexOf("Reading rooms"), "the wrapped paragraph follows its image");
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
 });

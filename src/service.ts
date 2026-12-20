@@ -1,8 +1,9 @@
 import { isAbsolute, join } from "node:path";
 import { constants } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, rm, writeFile, stat } from "node:fs/promises";
 import { PNG } from "pngjs";
-import { dimensions, documentInputSchema, documentSchema, type DocumentSpec } from "./model.js";
+import { dimensions, documentInputSchema, documentSchema, wrappedBlocks, type DocumentSpec } from "./model.js";
 import { makeTypst, quote } from "./typst.js";
 import { editableDocument, visualDocument, type RasterImage } from "./wordcraft.js";
 import { Gate, run, ToolError } from "./process.js";
@@ -35,6 +36,7 @@ export class DocumentService {
       }
     }
     const spec = documentSchema.parse(document);
+    if (!this.cfg.typstPackages && spec.blocks.some((_, i) => wrappedBlocks(spec.blocks, i))) throw new ToolError("Text wrap needs the Typst packages bundled with the plugin, and they are missing. Reinstall the plugin, or set wrap to none.");
     const images = await readImages(spec);
     return this.gate.use(async () => {
       if (!(await this.availableFonts()).includes(spec.typography.font)) throw new ToolError(`Font '${spec.typography.font}' is not installed. Call get_design_options for available fonts.`);
@@ -72,14 +74,14 @@ export class DocumentService {
       await writeFile(join(dir, `${stem}.typ`), `#set page(width: ${w}pt, height: auto, margin: 0pt, fill: none)\n#image(${quote(file)}, width: 100%)\n`, { mode: 0o600 });
       try {
         await this.typst(["compile", "--root", dir, "--format", "png", "--ppi", String(this.cfg.dpi), `${stem}.typ`, `${stem}.png`], dir);
-        const data = await readFile(join(dir, `${stem}.png`));
-        // PNG IHDR: width and height in pixels at bytes 16 and 20.
-        return { data, w, h: w * data.readUInt32BE(20) / data.readUInt32BE(16) };
+        const data = await readFile(join(dir, `${stem}.png`)), size = pngSize(data);
+        return { data, w, h: w * size.height / size.width };
       } finally { await Promise.all([rm(join(dir, `${stem}.typ`), { force: true }), rm(join(dir, `${stem}.png`), { force: true })]); }
     }));
   }
   private typst([command, ...args]: string[], cwd: string) {
-    return run(this.cfg.typst, [command!, ...this.cfg.fontPaths.flatMap((path) => ["--font-path", path]), ...args], cwd, this.cfg.timeoutMs);
+    const packages = command !== "fonts" && this.cfg.typstPackages ? ["--package-path", this.cfg.typstPackages] : [];
+    return run(this.cfg.typst, [command!, ...this.cfg.fontPaths.flatMap((path) => ["--font-path", path]), ...packages, ...args], cwd, this.cfg.timeoutMs);
   }
   private wc(args: string[], cwd: string) { return run(this.cfg.wordcraft, args, cwd, this.cfg.timeoutMs); }
   async export(documentKey: string, mode: "visual" | "editable"): Promise<{ record: SavedDocument; info: ExportInfo }> {
@@ -139,6 +141,31 @@ export class DocumentService {
     if (!Number.isInteger(page) || page < 1 || page > record.pages) throw new ToolError(`Page ${page} does not exist: this design has ${record.pages} page(s).`);
     return readFile(join(this.store.dir(record.id), `page-${page}.png`));
   }
+  // One page for checking, optionally zoomed into a region given in pixels of the
+  // full page image. A scale above 1 renders the page again at that multiple of
+  // the preview resolution, so zoomed detail is real rather than enlarged pixels.
+  // The crop and scale come back so positions convert to page pixels:
+  // page = crop + image / scale.
+  async pagePreview(record: SavedDocument, page: number, region?: Region, scale = 1) {
+    const full = await this.pageImage(record, page), size = pngSize(full);
+    const crop = region ?? { x: 0, y: 0, width: size.width, height: size.height };
+    if (crop.x + crop.width > size.width || crop.y + crop.height > size.height) throw new ToolError(`The region must lie within the page image, which is ${size.width}x${size.height} pixels.`);
+    if (scale * this.cfg.dpi > MAX_ZOOM_PPI) throw new ToolError(`scale can be at most ${Math.floor(MAX_ZOOM_PPI / this.cfg.dpi * 100) / 100} at this preview resolution.`);
+    const result = { page, page_count: record.pages, page_width: size.width, page_height: size.height, crop, scale };
+    if (!region && scale === 1) return { ...result, png: full };
+    const out = { width: Math.round(crop.width * scale), height: Math.round(crop.height * scale) };
+    if (Math.max(out.width, out.height) > MAX_ZOOM_SIDE) throw new ToolError(`A zoomed preview may be at most ${MAX_ZOOM_SIDE} pixels per side; this one would be ${out.width}x${out.height}. Choose a smaller region or scale.`);
+    if (scale === 1) return { ...result, png: cropPng(full, crop) };
+    return this.gate.use(async () => {
+      const dir = this.store.dir(record.id), file = `zoom-${randomUUID()}.png`;
+      try {
+        await this.typst(["compile", "--root", dir, "--pages", String(page), "--format", "png", "--ppi", String(this.cfg.dpi * scale), "document.typ", file], dir);
+        const zoomed = await readFile(join(dir, file)), bounds = pngSize(zoomed);
+        const x = Math.min(Math.round(crop.x * scale), bounds.width - 1), y = Math.min(Math.round(crop.y * scale), bounds.height - 1);
+        return { ...result, png: cropPng(zoomed, { x, y, width: Math.min(out.width, bounds.width - x), height: Math.min(out.height, bounds.height - y) }) };
+      } finally { await rm(join(dir, file), { force: true }); }
+    });
+  }
   // Page images as data URLs for the preview card; returned outside the model's view.
   async previews(record: SavedDocument): Promise<string[]> {
     return Promise.all(Array.from({ length: record.pages }, async (_, i) => `data:image/png;base64,${(await this.pageImage(record, i + 1)).toString("base64")}`));
@@ -168,6 +195,20 @@ export class DocumentService {
   }
 }
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024, MAX_TOTAL_IMAGE_BYTES = 60 * 1024 * 1024;
+// Zoomed previews stay bounded: one rendered page at most 576 ppi (128 MB of
+// pixels for A4) and a returned image at most 2000 pixels per side.
+const MAX_ZOOM_PPI = 576, MAX_ZOOM_SIDE = 2000;
+export interface Region { x: number; y: number; width: number; height: number }
+// PNG IHDR: width and height in pixels at bytes 16 and 20.
+export function pngSize(png: Buffer) { return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) }; }
+export function cropPng(png: Buffer, r: Region): Buffer {
+  const source = PNG.sync.read(png), out = new PNG({ width: r.width, height: r.height });
+  for (let y = 0; y < r.height; y++) {
+    const start = ((r.y + y) * source.width + r.x) * 4;
+    source.data.copy(out.data, y * r.width * 4, start, start + r.width * 4);
+  }
+  return PNG.sync.write(out);
+}
 // Identify an image by its content; the file name's extension is not trusted.
 export function imageType(bytes: Buffer): "png" | "jpg" | "svg" | null {
   if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "png";
