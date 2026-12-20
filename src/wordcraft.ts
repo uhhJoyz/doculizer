@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { dimensions, resolvePalette, spans, tableHeaderText, WRAP_GAP, wrappedBlocks, type DocumentSpec, type RichText } from "./model.js";
+import type { LaidOutPage } from "./word-layout.js";
 
 type Props = Record<string, unknown>;
 export interface NativePara {
@@ -139,28 +140,53 @@ export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): N
   return doc;
 }
 
-// An honest facsimile, not an editable conversion: one full-page image anchored
-// to each physical page. No inline image line-height overflow or blank end page.
-// Each page keeps its own size (a Typst design may mix them): a page whose size
-// differs from the next one's ends its section, and the next section starts on a
-// new page. A Typst design has no spec, so it gets plain page settings.
-export async function visualDocument(d: DocumentSpec | { title: string }, pages: { file: string; w: number; h: number }[]): Promise<NativeDocument> {
-  const doc: NativeDocument = "blocks" in d ? base(d) : {
-    body: [], core: { title: d.title, creator: "", description: "" }, settings: {},
-    lastSection: { marginTop: 0, marginBottom: 0, marginLeft: 0, marginRight: 0, header: 0, footer: 0 },
-  };
+// Pages of floating content, one after another. Each keeps its own size (a Typst
+// design may mix them): a page whose size differs from the next one's ends its
+// section, and the next section starts on a new page; a page the size of the one
+// before starts with a page break. Every page's blocks begin and end with a paragraph.
+function paginate(doc: NativeDocument, pages: { w: number; h: number; blocks: NativeBlock[] }[]) {
   const section = (w: number, h: number) => ({ ...doc.lastSection, pageW: w, pageH: h, landscape: w > h });
-  doc.media = {};
-  doc.core.description = "Visual facsimile: Typst-rendered page images, not editable text. Original PDF and source are supplied separately.";
-  for (const [index, { file, w, h }] of pages.entries()) {
-    const name = `page-${index + 1}.png`, previous = pages[index - 1], next = pages[index + 1];
-    doc.media[name] = (await readFile(file)).toString("base64");
-    doc.body.push({ kind: "para", text: "\ufffc", runs: [{ len: 3 }],
-      props: { pageBreakBefore: !!previous && previous.w === w && previous.h === h, spaceBefore: 0, spaceAfter: 0, lineSpacing: { rule: "exactly", value: 1 } },
-      objects: [{ type: "image", media: name, w, h, alt: `${d.title} — page ${index + 1}. Visual copy; see the original PDF for selectable text.`, float: { wrap: "behindText", hRel: "page", vRel: "page", x: 0, y: 0 } }],
-      ...next && (next.w !== w || next.h !== h) ? { section: { ...section(w, h), start: "nextPage" } } : {},
-    });
+  for (const [index, { w, h, blocks }] of pages.entries()) {
+    const previous = pages[index - 1], next = pages[index + 1], first = blocks[0] as NativePara, last = blocks.at(-1) as NativePara;
+    first.props = { pageBreakBefore: !!previous && previous.w === w && previous.h === h, ...first.props };
+    if (next && (next.w !== w || next.h !== h)) last.section = { ...section(w, h), start: "nextPage" };
+    doc.body.push(...blocks);
   }
   doc.lastSection = section(pages.at(-1)!.w, pages.at(-1)!.h);
+}
+// A Typst design has no spec, so it gets plain page settings with no margins.
+const plain = (title: string, description: string): NativeDocument => ({
+  body: [], core: { title, creator: "", description }, settings: {},
+  lastSection: { marginTop: 0, marginBottom: 0, marginLeft: 0, marginRight: 0, header: 0, footer: 0 },
+});
+const anchorProps = { spaceBefore: 0, spaceAfter: 0, lineSpacing: { rule: "exactly", value: 1 } };
+// An honest facsimile, not an editable conversion: one full-page image anchored
+// to each physical page. No inline image line-height overflow or blank end page.
+export async function visualDocument(d: DocumentSpec | { title: string }, pages: { file: string; w: number; h: number }[]): Promise<NativeDocument> {
+  const description = "Visual facsimile: Typst-rendered page images, not editable text. Original PDF and source are supplied separately.";
+  const doc = "blocks" in d ? base(d) : plain(d.title, description), media: Record<string, string> = {};
+  doc.core.description = description;
+  doc.media = media;
+  paginate(doc, await Promise.all(pages.map(async ({ file, w, h }, index) => {
+    const name = `page-${index + 1}.png`;
+    media[name] = (await readFile(file)).toString("base64");
+    return { w, h, blocks: [{ kind: "para" as const, text: "￼", runs: [{ len: 3 }], props: { ...anchorProps },
+      objects: [{ type: "image", media: name, w, h, alt: `${d.title} — page ${index + 1}. Visual copy; see the original PDF for selectable text.`, float: { wrap: "behindText", hRel: "page", vRel: "page", x: 0, y: 0 } }] }] };
+  })));
+  return doc;
+}
+// An editable copy of a PDF's pages, each rebuilt by layoutPage (word-layout.ts):
+// text in text boxes, tables, shapes and pictures anchored where the PDF has them.
+export function layoutDocument(title: string, pages: { w: number; h: number; laid: LaidOutPage }[]): NativeDocument {
+  const doc = plain(title, "Editable copy of a PDF's pages: text boxes, tables, shapes and pictures placed where the PDF has them.");
+  const parts: NonNullable<NativeDocument["parts"]> = doc.parts = {}, media: Record<string, string> = doc.media = {};
+  let stories = 0; // numbered across the document
+  paginate(doc, pages.map(({ w, h, laid }) => {
+    const offset = stories, [anchor, ...rest] = laid.blocks as [NativePara, ...NativeBlock[]];
+    stories += laid.boxes;
+    for (const [id, part] of Object.entries(laid.parts)) parts[String(offset + Number(id))] = part;
+    Object.assign(media, laid.media);
+    return { w, h, blocks: [{ ...anchor, objects: anchor.objects?.map((o) => typeof o.story === "number" ? { ...o, story: o.story + offset } : o) }, ...rest] };
+  }));
   return doc;
 }

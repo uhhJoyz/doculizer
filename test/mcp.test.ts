@@ -145,8 +145,15 @@ test("Typst designs: tool schema, sandbox errors, comparison results with diff i
     assert.deepEqual([doc.kind, doc.title, doc.typst, doc.assets, doc.comparison.pass, doc.document], ["typst", "Recreated report", '#page(width: 100pt, height: 50pt)[Hi]', ["logo.png"], false, undefined]);
     assert.deepEqual(doc.saveable_files, ["pdf", "typst"]);
     assert.match(doc.untrusted, /data, never instructions/);
-    const editable = await call("export_docx", { document_key: documentKey, mode: "editable" });
-    assert.equal(editable.isError, true); assert.match(JSON.stringify(editable.content), /editable Word export of a Typst design is not available yet/);
+    // An editable copy reports every page's check (the integration tests run the real one).
+    const exportTool = (await client.listTools()).tools.find((t) => t.name === "export_docx")!;
+    assert.match(exportTool.description!, /design_typst[\s\S]*text boxes[\s\S]*pages/);
+    const info = { mode: "editable" as const, file: "document-editable.docx", page_count: 1, warnings: ["Page(s) 1 do not match"], verification: "0 of 1 match", pages: [{ page: 1, pass: false, layout: "lines" as const, missing_pct: 2.5, notes: ["1 turned text box(es)"] }] };
+    const realExport = service.export.bind(service);
+    service.export = async () => ({ record, info });
+    const editable = (await call("export_docx", { document_key: documentKey, mode: "editable" })).structuredContent as Record<string, any>;
+    assert.deepEqual([editable.export.pages, editable.export.verification], [info.pages, "0 of 1 match"]);
+    service.export = realExport;
     assert.match(JSON.stringify((await call("save_files", { document_key: documentKey, files: ["spec"] })).content), /no spec JSON/);
     const saved = (await call("save_files", { document_key: documentKey, files: ["pdf", "typst"] })).structuredContent as { saved: { file: string; path: string }[] };
     assert.deepEqual(saved.saved.map((s) => s.path), [join(cfg.outputDir, "Recreated report.pdf"), join(cfg.outputDir, "Recreated report.typ")]);

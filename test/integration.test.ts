@@ -13,6 +13,8 @@ import { defaultPalette } from "../src/preference-defaults.js";
 import { PREAMBLE, pageCall, pageFunction, rotatedCall, type ReadPage, type ReadWord } from "./recreation.js";
 
 const enabled = process.env.DOCULIZER_INTEGRATION === "1";
+// The text of a DOCX's runs in document order, text boxes included (WordCraft's text export leaves those out).
+const wordText = (xml: string) => [...xml.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((m) => m[1]).join("");
 test("real Typst and WordCraft: multipage designs, both exports, native content, palette, idempotency and render parity", { skip: !enabled, timeout: 240000 }, async () => {
   const cfg = await testConfig(), service = new DocumentService(cfg);
   await service.init();
@@ -316,7 +318,7 @@ test("Typst designs are sandboxed: no reading outside typst/, no package downloa
   }
 });
 
-test("recreations in Typst pass the source comparison; rotate, merge, reorder, crop, skip and watermark by editing the Typst; visual Word export", { skip: !enabled, timeout: 300000 }, async () => {
+test("recreations in Typst pass the source comparison; rotate, merge, reorder, crop, skip and watermark by editing the Typst; visual Word export and editable Word copy", { skip: !enabled, timeout: 300000 }, async () => {
   const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
   await service.init();
   try {
@@ -393,10 +395,55 @@ test("recreations in Typst pass the source comparison; rotate, merge, reorder, c
     const key = merged.documentKey;
     const visual = await service.export(key, "visual");
     assert.equal(visual.info.page_count, 3); assert.match(visual.info.verification, /All 3 pages checked/);
-    await assert.rejects(service.export(key, "editable"), /not available yet/);
+    // Its editable copy: text boxes and a Word table placed as on the pages, every
+    // page checked. Page 2's turned note is a turned text box, which WordCraft's
+    // renderer draws unturned, so that page is reported as differing.
+    const copy = await service.export(key, "editable");
+    assert.deepEqual(copy.info.pages!.map((p) => [p.page, p.pass, p.layout]), [[1, true, "structured"], [2, false, "lines"], [3, true, "structured"]], JSON.stringify(copy.info.pages));
+    assert.match(copy.info.pages![1]!.notes!.join(), /turned text box/);
+    assert.match(copy.info.verification, /2 of 3 match; page\(s\) 2 differ/);
+    assert.ok(copy.info.warnings.some((w) => /Page\(s\) 2 do not match/.test(w)));
+    const copyXml = strFromU8(unzipSync(await readFile(join(service.store.dir(merged.record.id), copy.info.file)))["word/document.xml"]!);
+    assert.match(copyXml, /<wp:anchor [^>]*>(?:(?!<\/wp:anchor>).)*<wp:positionH relativeFrom="page">(?:(?!<\/wp:anchor>).)*<wps:txbx>(?:(?!<\/wp:anchor>).)*Quarterly/s, "text sits in page-anchored text boxes");
+    assert.match(copyXml, /<w:tblpPr [^>]*w:horzAnchor="page"[^>]*\/>(?:(?!<\/w:tbl>).)*<w:trHeight [^>]*w:hRule="exact"(?:(?!<\/w:tbl>).)*Paper/s, "the ruled table is a Word table floating at its place");
+    assert.match(copyXml, /<w:spacing [^>]*w:lineRule="exact"/);
+    assert.match(copyXml, /<w:kern w:val="2"\/>/);
+    assert.match(copyXml, /<a:xfrm rot="-?\d+"/, "the turned note's box is turned");
+    assert.equal((copyXml.match(/<w:pgSz /g) ?? []).length, 3, "a section per page size change");
+    for (const word of ["Quarterly fixture", "Paper", "colored", "Tilted note", "Quarterly notes"]) assert.ok(wordText(copyXml).includes(word), word);
     const zoom = await service.pagePreview(service.designPages(merged.record), 2, { x: 100, y: 100, width: 200, height: 100 }, 2);
     assert.deepEqual([pngSize(zoom.png).width, pngSize(zoom.png).height], [400, 200]);
     const files = await service.saveFiles(key, ["pdf", "typst", "docx_visual"]);
     assert.equal(await readFile(files[1]!.path, "utf8"), typst + pageCall("fixture1", ...a4) + pageCall("fixture2", ...landscape) + pageCall("notes1", ...notesSize));
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("a Typst design's editable Word copy matches every page: columns, justified text, scripts, a header band, translucent and dashed shapes, a ruled table", { skip: !enabled, timeout: 180000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  await service.init();
+  try {
+    const typst = [
+      '#set page(paper: "us-letter", margin: (x: 54pt, y: 60pt), header: rect(width: 100%, height: 24pt, fill: rgb("#163B50"), inset: 6pt, text(fill: white, weight: "bold")[Annual report]))',
+      '#set text(font: "Noto Sans", size: 10.5pt)', "#set par(justify: true)", '#set heading(numbering: "1.")',
+      "= Introduction", "#lorem(60) Water is H#sub[2]O and E = mc#super[2], see note#super[1].",
+      '#columns(2, gutter: 18pt)[== Left column\n#lorem(90)\n\n#rect(width: 100%, height: 20pt, radius: 4pt, fill: rgb("#EAF4F5"), stroke: (paint: rgb("#087E8B"), dash: "dashed"))\n== Right column\n#lorem(70) #box(fill: rgb(255, 0, 0, 80), width: 60pt, height: 12pt)]',
+      '#table(columns: (120pt, 80pt), stroke: 0.8pt + rgb("#333333"), fill: (x, y) => if y == 0 { rgb("#EAF4F5") }, [*Item*], [*Cost*], [Paper], [4], [_Ink_], [9])',
+      "- First point\n- Second point", '#align(right, text(size: 20pt, weight: "bold", fill: rgb("#BA3862"))[Closing title])',
+      "#pagebreak()", "#lorem(300)",
+    ].join("\n\n");
+    const { record, documentKey } = await service.designTypst({ title: "Annual report", typst });
+    assert.equal(record.pages, 2);
+    const { info } = await service.export(documentKey, "editable");
+    assert.deepEqual(info.pages!.map((p) => [p.pass, p.layout]), [[true, "structured"], [true, "structured"]], JSON.stringify(info.pages));
+    assert.match(info.verification, /2 of 2 match\./);
+    assert.ok(!info.warnings.some((w) => /do not match|Not installed/.test(w)), JSON.stringify(info.warnings));
+    const dir = service.store.dir(record.id), xml = strFromU8(unzipSync(await readFile(join(dir, info.file)))["word/document.xml"]!);
+    const boxes = (xml.match(/<wps:txbx>/g) ?? []).length, breaks = (xml.match(/<w:br\/>/g) ?? []).length;
+    assert.ok(boxes >= 6 && boxes < 30 && breaks > 30, `lines grouped into paragraphs in a few text boxes: ${boxes} boxes, ${breaks} line breaks`);
+    assert.match(xml, /<w:tblpPr /);
+    assert.match(xml, /<w:spacing w:val="-?\d+"\/>/, "justified spaces carry character spacing");
+    assert.match(xml, /<a:alpha val="\d+"\/>/, "the translucent box keeps its transparency");
+    assert.match(xml, /<a:prstDash val="dash"\/>/, "the dashed outline stays dashed");
+    for (const word of ["Annual report", "Introduction", "Left column", "Closing title", "Paper"]) assert.ok(wordText(xml).includes(word), word);
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
 });

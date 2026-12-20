@@ -7,7 +7,17 @@ import type { SourceInfo } from "./sources.js";
 import type { Comparison } from "./recreate.js";
 import { ToolError } from "./process.js";
 
-export interface ExportInfo { mode: "visual" | "editable"; file: string; warnings: string[]; page_count: number; verification: string }
+export interface ExportInfo {
+  mode: "visual" | "editable"; file: string; warnings: string[]; page_count: number; verification: string;
+  pages?: PageMatch[]; // an editable copy of a Typst design: each page's render check
+}
+// One page of an editable Word copy compared with the PDF page it copies.
+export interface PageMatch {
+  page: number; pass: boolean; layout: "structured" | "lines";
+  missing_pct?: number; extra_pct?: number; largest_patch_px?: number;
+  differences?: { x: number; y: number; width: number; height: number }[]; // largest unmatched patches, in points
+  notes?: string[];
+}
 // One job directory per design or opened source file, reached only through its
 // secret key. pages stays 0 until the job is complete, so half-made jobs never open.
 interface Job { id: string; keyHash: string; createdAt: number; expiresAt: number; pages: number }

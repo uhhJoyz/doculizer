@@ -4,9 +4,10 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, readdir, realpath, rm, writeFile, stat } from "node:fs/promises";
 import { dimensions, documentInputSchema, documentSchema, wrappedBlocks, type DocumentSpec } from "./model.js";
 import { makeTypst, quote } from "./typst.js";
-import { editableDocument, visualDocument, type RasterImage } from "./wordcraft.js";
+import { editableDocument, layoutDocument, visualDocument, type RasterImage } from "./wordcraft.js";
+import { layoutPage, metricsProbe, pageFaces, readLayout, type Face, type LayoutMode, type LayoutPage } from "./word-layout.js";
 import { execute, Gate, offlineEnv, run, ToolError } from "./process.js";
-import { Store, type SavedDesign, type SavedDocument, type SavedTypst, type ExportInfo } from "./store.js";
+import { Store, type SavedDesign, type SavedDocument, type SavedTypst, type ExportInfo, type PageMatch } from "./store.js";
 import type { Config } from "./config.js";
 import { ColorTermsStore, PreferencesStore } from "./preferences.js";
 import { defaultPalette } from "./preference-defaults.js";
@@ -14,7 +15,8 @@ import { fileStem, numbered, writeNew } from "./files.js";
 import { SourceService, type PageSource } from "./sources.js";
 import { charCount, loadPdf, pageInfo, textRuns } from "./pdf.js";
 import { compareDesign, MAX_PAGE_SIDE, packageImports, typstDesignSchema } from "./recreate.js";
-import { comparePng, cropPng, pngSize, type Region } from "./raster.js";
+import { comparePng, cropPng, matchPages, matchPasses, pngSize, type Region } from "./raster.js";
+import { PNG } from "pngjs";
 export { fileStem } from "./files.js";
 export { comparePng, cropPng, pngSize, type Region } from "./raster.js";
 
@@ -26,6 +28,7 @@ export class DocumentService {
   private readonly gate: Gate;
   private readonly locks = new Map<string, Promise<ExportInfo>>();
   private fonts?: Set<string>;
+  private systemFonts?: Set<string>;
   constructor(readonly cfg: Config) {
     this.store = new Store(cfg); this.preferences = new PreferencesStore(cfg); this.colorTerms = new ColorTermsStore(cfg); this.gate = new Gate(cfg.concurrency);
     this.sources = new SourceService(cfg, this.store, this.gate, (args, cwd) => this.typst(args, cwd), (args, cwd) => this.wc(args, cwd));
@@ -34,6 +37,12 @@ export class DocumentService {
   async availableFonts(): Promise<string[]> {
     if (!this.fonts) this.fonts = new Set((await this.typst(["fonts"], this.cfg.dataDir)).trim().split(/\r?\n/));
     return [...this.fonts];
+  }
+  // Font families installed on this computer, without those bundled with
+  // Doculizer or Typst: the ones Word and WordCraft can use.
+  private async installedFonts(): Promise<Set<string>> {
+    if (!this.systemFonts) this.systemFonts = new Set((await execute(this.cfg.typst, ["fonts", "--ignore-embedded-fonts"], this.cfg.dataDir, this.cfg.timeoutMs, offlineEnv())).stdout.trim().split(/\r?\n/));
+    return this.systemFonts;
   }
   // The Typst packages bundled with the plugin, as import specs: the only ones Typst can load.
   async bundledPackages(): Promise<string[]> {
@@ -191,7 +200,6 @@ export class DocumentService {
   private wc(args: string[], cwd: string) { return run(this.cfg.wordcraft, args, cwd, this.cfg.timeoutMs); }
   async export(documentKey: string, mode: "visual" | "editable"): Promise<{ record: SavedDesign; info: ExportInfo }> {
     const record = await this.store.authorize(documentKey), key = record.id;
-    if (record.kind === "typst" && mode === "editable") throw new ToolError("An editable Word export of a Typst design is not available yet. Deliver the PDF; make a visual (image-based, non-editable) Word file only if the user asks for Word after hearing that.");
     // Serialize exports for a document (including different modes) to avoid lost metadata.
     const prior = this.locks.get(key);
     if (prior) { await prior; return this.export(documentKey, mode); }
@@ -207,13 +215,9 @@ export class DocumentService {
     if (mode === "visual") {
       const size = (i: number) => record.kind === "typst" ? { w: record.sizes[i]![0], h: record.sizes[i]![1] } : dimensions(record.spec);
       native = await visualDocument(record.kind === "typst" ? { title: record.title } : record.spec, Array.from({ length: record.pages }, (_, i) => ({ file: join(dir, `page-${i + 1}.png`), ...size(i) })));
-    } else if (record.kind !== "typst") native = editableDocument(record.spec, await this.rasterImages(record));
-    else throw new ToolError("An editable Word export of a Typst design is not available yet.");
-    await writeFile(join(dir, `${stem}.json`), JSON.stringify(native), { mode: 0o600 });
-    // The final DOCX is written by WordCraft, never by a different DOCX library.
-    await this.wc(["convert", `${stem}.json`, `${stem}.docx`], dir);
-    const info = JSON.parse(await this.wc(["info", `${stem}.docx`], dir)) as { pages?: number };
-    if (!Number.isInteger(info.pages) || info.pages! < 1 || (await stat(join(dir, `${stem}.docx`))).size < 500) throw new ToolError("WordCraft produced an invalid document");
+    } else if (record.kind === "typst") return this.saveExport(record, await this.editableCopy(dir, record.title, record.sizes));
+    else native = editableDocument(record.spec, await this.rasterImages(record));
+    const info = { pages: await this.writeDocx(dir, stem, native) };
     const warnings = mode === "visual"
       ? ["Visual facsimile: pages are images, not editable/searchable text. Use the PDF for selectable text; use editable mode for Word editing.", `Page images are rendered at ${this.cfg.dpi} DPI; fine detail may soften at high zoom or in print.`]
       : ["Editable export preserves content, palette, page setup, styles, tables and lists, but Typst and Word use different layout engines. Line wrapping and pagination are not guaranteed to match.", "Fonts must also be installed on the recipient's computer. WordCraft is alpha; inspect the downloaded DOCX before sharing."];
@@ -232,10 +236,96 @@ export class DocumentService {
       verification = `All ${record.pages} pages checked using WordCraft's renderer at ${this.cfg.dpi} DPI; maximum normalized mean RGB error ${(maxError * 100).toFixed(3)}%. This does not certify Microsoft Word rendering.`;
       warnings.push("Visual check uses WordCraft's renderer, not Microsoft Word. Review in the target Word client before distributing.");
     } else if (info.pages !== record.pages) warnings.push(`Pagination differs: Typst ${record.pages} page(s), WordCraft ${info.pages} page(s).`);
-    const result: ExportInfo = { mode, file: `${stem}.docx`, page_count: info.pages!, warnings, verification };
-    record.exports[mode] = result;
+    return this.saveExport(record, { mode, file: `${stem}.docx`, page_count: info.pages, warnings, verification });
+  }
+  private async saveExport(record: SavedDesign, result: ExportInfo) {
+    record.exports[result.mode] = result;
     await this.store.save(record);
     return result;
+  }
+  // The final DOCX is written by WordCraft from its native JSON, never by a
+  // different DOCX library. Returns WordCraft's page count.
+  private async writeDocx(dir: string, stem: string, native: unknown): Promise<number> {
+    await writeFile(join(dir, `${stem}.json`), JSON.stringify(native), { mode: 0o600 });
+    await this.wc(["convert", `${stem}.json`, `${stem}.docx`], dir);
+    const info = JSON.parse(await this.wc(["info", `${stem}.docx`], dir)) as { pages?: number };
+    if (!Number.isInteger(info.pages) || info.pages! < 1 || (await stat(join(dir, `${stem}.docx`))).size < 500) throw new ToolError("WordCraft produced an invalid document");
+    return info.pages!;
+  }
+  // An editable Word copy of a PDF, rebuilt from its pages (word-layout.ts) and
+  // checked page by page against their images with the recreation check. dir
+  // holds document.pdf, its page-N.png renders at the preview resolution and
+  // receives document-editable.docx; sizes are its pages' sizes in points. Pages
+  // the structured layout (Word tables, paragraphs sharing text boxes) does not
+  // reproduce are laid out again line by line; pages that still differ are
+  // listed, never passed off as matching.
+  private async editableCopy(dir: string, title: string, sizes: [number, number][]): Promise<ExportInfo> {
+    const stem = "document-editable", n = sizes.length;
+    const pages = await readLayout(new Uint8Array(await readFile(join(dir, "document.pdf"))), this.cfg.pdfjsData);
+    if (pages.length !== n) throw new ToolError("The design's PDF changed since it was made; design it again.");
+    const { faces, uninstalled } = await this.fontFaces(pages, dir);
+    const modes: LayoutMode[] = pages.map(() => "structured"), checks: PageMatch[] = [];
+    let count = 0;
+    for (let round = 0; round < 2; round++) {
+      const laid = pages.map((page, i) => layoutPage(page, faces, modes[i]!));
+      count = await this.writeDocx(dir, stem, layoutDocument(title, laid.map((l, i) => ({ w: sizes[i]![0], h: sizes[i]![1], laid: l }))));
+      if (count !== n) { checks.length = 0; modes.fill("lines"); continue; }
+      for (let i = 0; i < n; i++) {
+        if (round && checks[i]?.pass) continue;
+        const notes = [...laid[i]!.notes, ...pages[i]!.undecoded ? [`${pages[i]!.undecoded} image(s) pdf.js could not decode left out`] : []];
+        checks[i] = await this.checkPage(dir, `${stem}.docx`, i + 1, modes[i]!, notes);
+      }
+      if (checks.every((c) => c.pass)) break;
+      checks.forEach((c, i) => { if (!c.pass) modes[i] = "lines"; });
+    }
+    const failed = checks.filter((c) => !c.pass).map((c) => c.page), dpi = this.cfg.dpi;
+    const warnings = [
+      "Editable copy rebuilt from the PDF's pages: the text is real, editable text in text boxes anchored where the PDF has it, ruled tables are Word tables, and shapes and pictures sit behind the text. Word does not reflow text from one box into another: a longer edit may need its box moved or resized.",
+      ...count !== n ? [`WordCraft laid the copy out on ${count} page(s) instead of ${n}; no page was checked.`] : failed.length ? [`Page(s) ${failed.join(", ")} do not match the PDF within tolerance: see pages for where they differ. Say so when delivering; the PDF is exact.`] : [],
+      ...uninstalled.length ? [`Not installed on this computer: ${uninstalled.slice(0, 5).join(", ")}${uninstalled.length > 5 ? " and others" : ""}. Doculizer bundles fonts for Typst only, so Word and the check use a substitute until the font is installed.`] : [],
+      "Fonts must also be installed on the recipient's computer. Checked with WordCraft's renderer, not Microsoft Word: review the copy in Word before sharing.",
+    ];
+    const verification = count !== n ? `WordCraft laid the copy out on ${count} page(s); the PDF has ${n}. No page was compared, so none is claimed to match.`
+      : `Each page rendered by WordCraft at ${dpi} DPI and compared with the PDF page by the recreation check (tolerance ${COPY_TOLERANCE} px at 144 DPI): ${n - failed.length} of ${n} match${failed.length ? `; page(s) ${failed.join(", ")} differ` : ""}. This does not certify Microsoft Word rendering.`;
+    return { mode: "editable", file: `${stem}.docx`, page_count: count, warnings, verification, pages: count === n ? checks : pages.map((_, i) => ({ page: i + 1, pass: false, layout: modes[i]!, notes: ["not checked: page count differs"] })) };
+  }
+  // One page of a Word copy rendered by WordCraft and compared with the PDF's
+  // page image by the recreation check (raster.ts).
+  private async checkPage(dir: string, docx: string, page: number, layout: LayoutMode, notes: string[]): Promise<PageMatch> {
+    const rendered = `verify-${page}.png`, scale = this.cfg.dpi / 144, px = this.cfg.dpi / 72, r1 = (v: number) => Math.round(v * 10) / 10;
+    await this.wc(["render", docx, rendered, "--page", String(page), "--scale", String(px)], dir);
+    try {
+      const source = PNG.sync.read(await readFile(join(dir, `page-${page}.png`))), copy = PNG.sync.read(await readFile(join(dir, rendered)));
+      if (Math.abs(source.width - copy.width) > 2 || Math.abs(source.height - copy.height) > 2) return { page, pass: false, layout, notes: [...notes, "the page size differs"] };
+      const m = matchPages(source, copy, COPY_TOLERANCE * scale, [], scale), pass = matchPasses(m, scale);
+      return {
+        page, pass, layout, missing_pct: Math.round(m.missing * 1e5) / 1e3, extra_pct: Math.round(m.extra * 1e5) / 1e3, largest_patch_px: Math.round(m.largest / (scale * scale)),
+        ...!pass && m.patches.length ? { differences: m.patches.slice(0, 3).map((p) => ({ x: r1(p.x / px), y: r1(p.y / px), width: r1(p.width / px), height: r1(p.height / px) })) } : {},
+        ...notes.length ? { notes } : {},
+      };
+    } finally { await rm(join(dir, rendered), { force: true }); }
+  }
+  // Word's name for each font the pages use, with the advances Word will give
+  // its space and its words, which Typst measures on the installed font (a PDF
+  // need not hold a space, and its words' widths include tracking and special
+  // glyphs). Also the families Word cannot find: those not installed here.
+  private async fontFaces(pages: LayoutPage[], dir: string) {
+    const named = Object.entries(pageFaces(pages, await this.availableFonts())), faces: Record<string, Face> = {};
+    if (named.length) {
+      const root = join(dir, "measure");
+      await mkdir(root, { recursive: true, mode: 0o700 });
+      try {
+        await writeFile(join(root, "metrics.typ"), metricsProbe(named.map(([, f]) => f)), { mode: 0o600 });
+        const metrics = JSON.parse(await this.typst(["query", "--root", root, join("measure", "metrics.typ"), "<metrics>", "--field", "value", "--one"], dir)) as unknown;
+        named.forEach(([name, { texts, ...face }], i) => {
+          const [space, widths] = Array.isArray(metrics) && Array.isArray(metrics[i]) ? metrics[i] as [unknown, unknown] : [NaN, []];
+          const valid = (v: unknown): v is number => typeof v === "number" && v >= 0 && v < 1000;
+          faces[name] = { ...face, space: valid(space) && space > 0 && space < 2 ? space : 0.25, widths: Object.fromEntries(texts.flatMap((t, k) => { const v = Array.isArray(widths) ? widths[k] : undefined; return valid(v) ? [[t, v]] : []; })) };
+        });
+      } finally { await rm(root, { recursive: true, force: true }); }
+    }
+    const installed = await this.installedFonts();
+    return { faces, uninstalled: [...new Set(Object.values(faces).map((f) => f.family))].filter((f) => !installed.has(f)).sort() };
   }
   view(record: SavedDesign, documentKey: string) {
     return {
@@ -323,6 +413,8 @@ const MAX_IMAGE_BYTES = 20 * 1024 * 1024, MAX_TOTAL_IMAGE_BYTES = 60 * 1024 * 10
 // Zoomed previews stay bounded: one rendered page at most 576 ppi (128 MB of
 // pixels for A4) and a returned image at most 2000 pixels per side.
 const MAX_ZOOM_PPI = 576, MAX_ZOOM_SIDE = 2000;
+// An editable copy's pages are checked with the recreation check's default tolerance, in pixels at 144 DPI.
+const COPY_TOLERANCE = 3;
 // Identify an image by its content; the file name's extension is not trusted.
 export function imageType(bytes: Buffer): "png" | "jpg" | "svg" | null {
   if (bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "png";

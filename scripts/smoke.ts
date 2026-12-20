@@ -2,7 +2,8 @@
 // as its .mcp.json tells ChatGPT Desktop to, draw artwork with VectorCraft, then design, export,
 // preview (and zoom into) and save a real document that contains it, once with text wrapped
 // around it, then open the saved PDF and Word files as source files and read them back,
-// and recreate a Typst-made PDF page for page with design_typst, checked against it.
+// and recreate a Typst-made PDF page for page with design_typst, checked against it, and
+// export that recreation as an editable Word copy, checked page by page.
 // Uses temporary data and output folders; the user's own files are untouched.
 //
 //   <plugin>/runtime/node build/smoke.mjs <plugin>
@@ -147,6 +148,16 @@ try {
   const recreatedVisual = (await call(docs, "export_docx", { document_key: recreated.structuredContent.document_key, mode: "visual" })).structuredContent.export;
   check(/All 2 pages checked/.test(recreatedVisual.verification), recreatedVisual.verification);
   step("design_typst: recreated a Typst PDF page for page and turned a page, both passing the comparison; a wrong word failed; sandbox refused /etc/passwd and package downloads; visual Word export of a portrait and landscape recreation");
+  // The recreation's editable Word copy: placed text boxes and a Word table, each
+  // page checked. WordCraft sees only installed fonts, so without Noto Sans
+  // installed the pages are reported as differing instead.
+  const copy = (await call(docs, "export_docx", { document_key: recreated.structuredContent.document_key, mode: "editable" })).structuredContent.export;
+  const fontsInstalled = !copy.warnings.some((w: string) => /Not installed on this computer/.test(w));
+  check(copy.pages.length === 2 && (!fontsInstalled || copy.pages.every((p: { pass: boolean }) => p.pass)), `editable copy: ${JSON.stringify(copy)}`);
+  const copyFile = (await call(docs, "save_files", { document_key: recreated.structuredContent.document_key, files: ["docx_editable"] })).structuredContent.saved[0].path as string;
+  const copyXml = strFromU8(unzipSync(await readFile(copyFile))["word/document.xml"]!);
+  check(/<wp:positionH relativeFrom="page">/.test(copyXml) && copyXml.includes("<wps:txbx>") && copyXml.includes("<w:tblpPr ") && copyXml.includes("Recreation") && copyXml.includes("Matched"), "the editable copy should place text boxes and a table on the page");
+  step(`editable Word copy of the recreation: ${copy.verification}${fontsInstalled ? "" : " (fonts not installed here)"}`);
   const shown = await call(docs, "show_document", { document_key: key });
   const previews = (shown._meta as Record<string, string[]>)["doculizer/previews"]!;
   check(previews.length === pages && previews.every((p) => p.startsWith("data:image/png;base64,")), "preview card needs every page inline");

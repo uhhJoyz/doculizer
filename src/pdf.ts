@@ -136,6 +136,7 @@ export interface Word {
   text: string; x: number; y: number; width: number; height: number; baseline: number; size: number;
   font: string; bold?: true; italic?: true; color: string | null; angle?: number; invisible?: true;
   origin?: [x: number, y: number]; // where a turned word's baseline starts (its box is the turned glyphs' bounds)
+  length?: number; // with metrics, for a turned word: from its origin to where its baseline ends
 }
 export interface Shape {
   kind: "line" | "rect" | "path"; x: number; y: number; width: number; height: number;
@@ -159,8 +160,9 @@ const list = (v: unknown): number[] | null => v && typeof v === "object" && "len
 const color = (args: unknown[]) => typeof args[0] === "string" ? args[0] : Array.isArray(args) && args.length >= 3 ? `#${args.slice(0, 3).map((v) => Math.round(Number(v)).toString(16).padStart(2, "0")).join("")}` : null;
 // Interpret the page's operator list the way pdf.js's canvas renderer does,
 // tracking the transform, colors and text state, to place every glyph, painted
-// path and image on the page.
-export async function pageGraphics(page: Page): Promise<Graphics> {
+// path and image on the page. metrics adds what laying the page out again needs:
+// turned words' lengths and long paths' data.
+export async function pageGraphics(page: Page, metrics = false): Promise<Graphics> {
   const { OPS } = await pdfjs();
   const vp = viewport(page).transform as Matrix, operators = await page.getOperatorList();
   const glyphs: Glyph[] = [], shapes: Shape[] = [], segments: Segment[] = [], images: PlacedImage[] = [], fonts: Record<string, FontInfo> = {};
@@ -241,7 +243,7 @@ export async function pageGraphics(page: Page): Promise<Graphics> {
         if (!fill && !stroke) break; // clipping paths paint nothing
         const data = (args[1] as ArrayLike<number>[] | undefined)?.[0];
         if (!data) break;
-        const m = mul(s.ctm, vp), shape = pathShape(data, m, [OPS.closeStroke, OPS.closeFillStroke, OPS.closeEOFillStroke].includes(paint));
+        const m = mul(s.ctm, vp), shape = pathShape(data, m, [OPS.closeStroke, OPS.closeFillStroke, OPS.closeEOFillStroke].includes(paint), metrics);
         if (!shape) break;
         const scale = Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2])); // line widths scale with the transform's area
         const alpha = Math.min(fill ? s.fillAlpha : 1, stroke ? s.strokeAlpha : 1);
@@ -272,11 +274,11 @@ export async function pageGraphics(page: Page): Promise<Graphics> {
         break;
     }
   }
-  return { words: words(glyphs), shapes, segments, images, fonts };
+  return { words: words(glyphs, metrics), shapes, segments, images, fonts };
 }
 // One painted path: a line, an axis-aligned rectangle or a general path (SVG path
-// data in page coordinates), plus its straight segments.
-function pathShape(data: ArrayLike<number>, m: Matrix, close: boolean) {
+// data in page coordinates; long data only when whole is set), plus its straight segments.
+function pathShape(data: ArrayLike<number>, m: Matrix, close: boolean, whole = false) {
   const parts: string[] = [], points: [number, number][] = [], segments: Segment[] = [], subpaths: [number, number][][] = [];
   let current: [number, number][] = [], curved = false;
   const p = (k: number) => at(m, data[k]!, data[k + 1]!);
@@ -299,12 +301,12 @@ function pathShape(data: ArrayLike<number>, m: Matrix, close: boolean) {
   const corners = only && !curved ? (only.length === 5 && Math.hypot(only[4]![0] - only[0]![0], only[4]![1] - only[0]![1]) < 0.01 ? only.slice(0, 4) : only) : null;
   if (corners?.length === 4 && corners.every((c, k) => { const n = corners[(k + 1) % 4]!; return Math.abs(c[0] - n[0]) < 0.01 || Math.abs(c[1] - n[1]) < 0.01; })) return { shape: { kind: "rect" as const, ...bounds }, segments };
   const d = parts.join(" ");
-  return { shape: { kind: "path" as const, ...bounds, ...d.length <= 4000 ? { d } : {} }, segments };
+  return { shape: { kind: "path" as const, ...bounds, ...whole || d.length <= 4000 ? { d } : {} }, segments };
 }
 // Glyphs join into a word while their style matches and each starts where the
 // last ended; whitespace and gaps end words. A word whose style changes part way
 // through arrives as adjacent pieces.
-function words(glyphs: Glyph[]): Word[] {
+function words(glyphs: Glyph[], metrics = false): Word[] {
   const out: { word: Word; glyph: Glyph; corners: [number, number][] }[] = [];
   let current: (typeof out)[number] | undefined;
   for (const g of glyphs) {
@@ -321,9 +323,9 @@ function words(glyphs: Glyph[]): Word[] {
     current = { word: { text: g.text, x: 0, y: 0, width: 0, height: 0, baseline: r2(g.oy), size: r2(g.size), font: g.font, color: g.color, ...Math.abs(g.angle) > 0.5 ? { angle: r2(g.angle), origin: [r2(g.ox), r2(g.oy)] as [number, number] } : {}, ...g.invisible ? { invisible: true as const } : {} }, glyph: g, corners: [...g.corners] };
     out.push(current);
   }
-  return out.map(({ word, corners }) => {
-    const b = box(corners);
-    return { ...word, text: word.text.replace(/[ﬀ-ﬆ]/g, (c) => c.normalize("NFKC")), x: r2(b.x), y: r2(b.y), width: r2(b.width), height: r2(b.height) };
+  return out.map(({ word, glyph, corners }) => {
+    const b = box(corners), length = word.origin && metrics ? { length: r2(Math.hypot(glyph.ex - word.origin[0], glyph.ey - word.origin[1])) } : {};
+    return { ...word, text: word.text.replace(/[ﬀ-ﬆ]/g, (c) => c.normalize("NFKC")), x: r2(b.x), y: r2(b.y), width: r2(b.width), height: r2(b.height), ...length };
   });
 }
 export function styleWords(words: Word[], fonts: Record<string, FontInfo>): Word[] {
