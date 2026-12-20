@@ -1,0 +1,31 @@
+import { spawn } from "node:child_process";
+
+export class ToolError extends Error {}
+export async function run(binary: string, args: string[], cwd: string, timeoutMs = 60000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(binary, args, { cwd, shell: false, env: { ...process.env, WORDCRAFT_NO_PREFS: "1", WORDCRAFT_REGION: "en-GB" }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", exceeded = false, timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, timeoutMs);
+    proc.stdout.on("data", (b: Buffer) => {
+      if (stdout.length + b.length > 2_000_000) { exceeded = true; proc.kill("SIGKILL"); } else stdout += b.toString();
+    });
+    proc.stderr.on("data", (b: Buffer) => { if (stderr.length < 32000) stderr += b.toString(); });
+    proc.on("error", (e) => { clearTimeout(timer); reject(new ToolError(`Cannot execute ${binary}: ${e.message}. Install the CLI or configure its binary path.`)); });
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) reject(new ToolError(`${binary} exceeded the ${timeoutMs}ms time limit`));
+      else if (exceeded) reject(new ToolError(`${binary} output exceeded its safety limit`));
+      else if (code !== 0) reject(new ToolError(`${binary} failed (exit ${code}): ${stderr.slice(0, 4000)}`));
+      else resolve(stdout);
+    });
+  });
+}
+export class Gate {
+  private active = 0;
+  constructor(private readonly max: number) {}
+  async use<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.max) throw new ToolError("The document renderer is busy; retry shortly.");
+    this.active++;
+    try { return await fn(); } finally { this.active--; }
+  }
+}

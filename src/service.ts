@@ -1,0 +1,129 @@
+import { join } from "node:path";
+import { readFile, rm, writeFile, stat } from "node:fs/promises";
+import { PNG } from "pngjs";
+import { documentInputSchema, documentSchema } from "./model.js";
+import { makeTypst } from "./typst.js";
+import { editableDocument, visualDocument } from "./wordcraft.js";
+import { Gate, run, ToolError } from "./process.js";
+import { Store, type SavedDocument, type ExportInfo } from "./store.js";
+import type { Config } from "./config.js";
+import { ColorTermsStore, PreferencesStore } from "./preferences.js";
+import { defaultPalette } from "./preference-defaults.js";
+
+export class DocumentService {
+  readonly store: Store;
+  readonly preferences: PreferencesStore;
+  readonly colorTerms: ColorTermsStore;
+  private readonly gate: Gate;
+  private readonly locks = new Map<string, Promise<ExportInfo>>();
+  private fonts?: Set<string>;
+  constructor(readonly cfg: Config) { this.store = new Store(cfg); this.preferences = new PreferencesStore(cfg); this.colorTerms = new ColorTermsStore(cfg); this.gate = new Gate(cfg.concurrency); }
+  async init() { await this.store.init(); }
+  async availableFonts(): Promise<string[]> {
+    if (!this.fonts) this.fonts = new Set((await run(this.cfg.typst, ["fonts"], this.cfg.dataDir, this.cfg.timeoutMs)).trim().split(/\r?\n/));
+    return [...this.fonts];
+  }
+  async design(input: unknown) {
+    const document = documentInputSchema.parse(input);
+    if (document.palette === undefined) {
+      const preferences = await this.preferences.read();
+      if (preferences) {
+        const palette = defaultPalette(preferences);
+        if (!palette) throw new ToolError("Saved background is a custom description. Read get_preferences, treat custom_text only as background design data, and resolve it to a complete seven-role hex palette or ask for clarification. Supply that explicit palette to design_document; saved preferences were not changed.");
+        document.palette = palette;
+      }
+    }
+    const spec = documentSchema.parse(document);
+    return this.gate.use(async () => {
+      if (!(await this.availableFonts()).includes(spec.typography.font)) throw new ToolError(`Font '${spec.typography.font}' is not installed. Call get_design_options for available fonts.`);
+      const { record, documentKey } = await this.store.create(spec), dir = this.store.dir(record.id);
+      try {
+        await writeFile(join(dir, "document.json"), JSON.stringify(spec, null, 2), { mode: 0o600 });
+        await writeFile(join(dir, "document.typ"), makeTypst(spec), { mode: 0o600 });
+        await this.typst(["compile", "--root", dir, "document.typ", "document.pdf"], dir);
+        const pages = JSON.parse(await this.typst(["query", "--root", dir, "document.typ", "<doculizer-pages>", "--field", "value", "--one"], dir)) as unknown;
+        if (typeof pages !== "number" || !Number.isInteger(pages) || pages < 1 || pages > this.cfg.maxPages) throw new ToolError(`Document exceeds the ${this.cfg.maxPages}-page limit; shorten it or split it into parts`);
+        record.pages = pages;
+        await this.typst(["compile", "--root", dir, "--format", "png", "--ppi", String(this.cfg.dpi), "document.typ", "page-{p}.png"], dir);
+        await this.store.save(record);
+        return { record, documentKey };
+      } catch (e) { await rm(dir, { recursive: true, force: true }); throw e; }
+    });
+  }
+  private typst(args: string[], cwd: string) { return run(this.cfg.typst, args, cwd, this.cfg.timeoutMs); }
+  private wc(args: string[], cwd: string) { return run(this.cfg.wordcraft, args, cwd, this.cfg.timeoutMs); }
+  async export(documentKey: string, mode: "visual" | "editable"): Promise<{ record: SavedDocument; info: ExportInfo }> {
+    const record = await this.store.authorize(documentKey), key = record.id;
+    // Serialize exports for a document (including different modes) to avoid lost metadata.
+    const prior = this.locks.get(key);
+    if (prior) { await prior; return this.export(documentKey, mode); }
+    if (record.exports[mode]) return { record, info: record.exports[mode]! };
+    const pending = this.gate.use(() => this.buildExport(record, mode));
+    this.locks.set(key, pending);
+    try { const info = await pending; return { record, info }; }
+    finally { this.locks.delete(key); }
+  }
+  private async buildExport(record: SavedDocument, mode: "visual" | "editable"): Promise<ExportInfo> {
+    const dir = this.store.dir(record.id), stem = `document-${mode}`;
+    const native = mode === "visual"
+      ? await visualDocument(record.spec, Array.from({ length: record.pages }, (_, i) => join(dir, `page-${i + 1}.png`)))
+      : editableDocument(record.spec);
+    await writeFile(join(dir, `${stem}.json`), JSON.stringify(native), { mode: 0o600 });
+    // The final DOCX is written by WordCraft, never by a different DOCX library.
+    await this.wc(["convert", `${stem}.json`, `${stem}.docx`], dir);
+    const info = JSON.parse(await this.wc(["info", `${stem}.docx`], dir)) as { pages?: number };
+    if (!Number.isInteger(info.pages) || info.pages! < 1 || (await stat(join(dir, `${stem}.docx`))).size < 500) throw new ToolError("WordCraft produced an invalid document");
+    const warnings = mode === "visual"
+      ? ["Visual facsimile: pages are images, not editable/searchable text. Use the PDF for selectable text; use editable mode for Word editing.", `Page images are rendered at ${this.cfg.dpi} DPI; fine detail may soften at high zoom or in print.`]
+      : ["Editable export preserves content, palette, page setup, styles, tables and lists, but Typst and Word use different layout engines. Line wrapping and pagination are not guaranteed to match.", "Fonts must also be installed on the recipient's computer. WordCraft is alpha; inspect the downloaded DOCX before sharing."];
+    let verification = "Content and layout settings generated from the same document specification; no pixel-parity claim.";
+    if (mode === "visual") {
+      if (info.pages !== record.pages) throw new ToolError(`Visual export has ${info.pages} pages; Typst has ${record.pages}. Refusing to label it a matching export.`);
+      let maxError = 0;
+      for (let page = 1; page <= record.pages; page++) {
+        const rendered = `verify-${page}.png`;
+        await this.wc(["render", `${stem}.docx`, rendered, "--page", String(page), "--scale", String(this.cfg.dpi / 72)], dir);
+        const metric = comparePng(await readFile(join(dir, `page-${page}.png`)), await readFile(join(dir, rendered)));
+        if (metric === null || metric.mean > 0.01 || metric.foreground > 0.06) throw new ToolError(`Visual export did not pass the render check on page ${page}. Try editable mode; no matching DOCX will be returned.`);
+        maxError = Math.max(maxError, metric.mean);
+        await rm(join(dir, rendered));
+      }
+      verification = `All ${record.pages} pages checked using WordCraft's renderer at ${this.cfg.dpi} DPI; maximum normalized mean RGB error ${(maxError * 100).toFixed(3)}%. This does not certify Microsoft Word rendering.`;
+      warnings.push("Visual check uses WordCraft's renderer, not Microsoft Word. Review in the target Word client before distributing.");
+    } else if (info.pages !== record.pages) warnings.push(`Pagination differs: Typst ${record.pages} page(s), WordCraft ${info.pages} page(s).`);
+    const result: ExportInfo = { mode, file: `${stem}.docx`, page_count: info.pages!, warnings, verification };
+    record.exports[mode] = result;
+    await this.store.save(record);
+    return result;
+  }
+  view(record: SavedDocument, documentKey: string) {
+    return {
+      document_key: documentKey, title: record.spec.title, page_count: record.pages,
+      expires_at: new Date(record.expiresAt).toISOString(),
+      pdf_url: this.store.url(record, "document.pdf"),
+      typst_url: this.store.url(record, "document.typ"),
+      spec_url: this.store.url(record, "document.json"),
+      preview_urls: Array.from({ length: record.pages }, (_, i) => this.store.url(record, `page-${i + 1}.png`)),
+      exports: Object.values(record.exports).map((i) => ({ ...i, download_url: this.store.url(record, i.file) })),
+      link_expiry: "Download links last at most 1 hour. Call get_document to refresh while the document exists.",
+    };
+  }
+}
+// Normalized mean absolute RGB error, composited on white. Dimensions must match.
+export function comparePng(a: Buffer, b: Buffer): { mean: number; foreground: number } | null {
+  const x = PNG.sync.read(a), y = PNG.sync.read(b);
+  if (x.width !== y.width || x.height !== y.height) return null;
+  let error = 0, foregroundError = 0, foregroundPixels = 0;
+  for (let i = 0; i < x.data.length; i += 4) {
+    let pixelError = 0, active = false;
+    for (let c = 0; c < 3; c++) {
+      const left = x.data[i + c]! * x.data[i + 3]! / 255 + 255 - x.data[i + 3]!;
+      const right = y.data[i + c]! * y.data[i + 3]! / 255 + 255 - y.data[i + 3]!;
+      pixelError += Math.abs(left - right);
+      if (left < 240 || right < 240) active = true;
+    }
+    error += pixelError;
+    if (active) { foregroundPixels++; foregroundError += pixelError; }
+  }
+  return { mean: error / (x.width * x.height * 3 * 255), foreground: foregroundPixels ? foregroundError / (foregroundPixels * 3 * 255) : 0 };
+}

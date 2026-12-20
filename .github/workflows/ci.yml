@@ -1,0 +1,21 @@
+name: test
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check && npm test && npm run build
+      - run: sudo apt-get update && sudo apt-get install -y fonts-noto-core fonts-dejavu-core libfontconfig1 libfreetype6
+      - run: npm run install:tools
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: npm run test:integration
+        env:
+          TYPST_BIN: ./.tools/typst
+          WORDCRAFT_BIN: ./.tools/wordcraft-cli

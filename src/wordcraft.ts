@@ -1,0 +1,126 @@
+import { readFile } from "node:fs/promises";
+import { dimensions, resolvePalette, spans, tableHeaderText, type DocumentSpec, type RichText } from "./model.js";
+
+type Props = Record<string, unknown>;
+export interface NativePara {
+  kind: "para"; text: string; runs: { len: number; props?: Props }[];
+  props: Props; mark?: Props; objects?: Props[];
+}
+export interface NativeTable { kind: "table"; grid: number[]; props: Props; rows: { props: Props; cells: { props: Props; blocks: NativeBlock[] }[] }[] }
+export type NativeBlock = NativePara | NativeTable;
+export interface NativeDocument {
+  body: NativeBlock[]; lastSection: Props; core: Props; settings: Props;
+  styles?: Props; numbering?: { abstracts: Props[]; nums: Props[] };
+  parts?: Record<string, { kind: string; blocks: NativeBlock[] }>;
+  media?: Record<string, string>;
+}
+function paragraph(t: RichText, d: DocumentSpec, props: Props = {}, chr: Props = {}): NativePara {
+  const palette = resolvePalette(d), ss = spans(t);
+  return {
+    kind: "para", text: ss.map((s) => s.text).join(""),
+    runs: ss.map((s) => ({ len: Buffer.byteLength(s.text, "utf8"), props: {
+      ...chr, ...(s.bold ? { bold: true } : {}), ...(s.italic ? { italic: true } : {}),
+      ...(s.code ? { font: "DejaVu Sans Mono" } : {}),
+      ...(s.color ? { color: palette[s.color] } : {}),
+      ...(s.link ? { link: s.link, underline: "single", color: palette.accent } : {}),
+    } })), props: { style: "Normal", ...props }, mark: chr,
+  };
+}
+function base(d: DocumentSpec): NativeDocument {
+  const { w, h } = dimensions(d), m = d.page.margin_pt;
+  return {
+    body: [], lastSection: { pageW: w, pageH: h, landscape: d.page.orientation === "landscape", marginTop: m, marginBottom: m, marginLeft: m, marginRight: m, header: m / 2, footer: m / 2 },
+    core: { title: d.title, creator: d.author ?? "", description: "Designed with Typst; exported with WordCraft CLI" },
+    settings: { pageColor: resolvePalette(d).background, majorFont: d.typography.font, minorFont: d.typography.font },
+  };
+}
+export function editableDocument(d: DocumentSpec): NativeDocument {
+  const doc = base(d), p = resolvePalette(d), size = d.typography.size_pt;
+  const style = (id: string, chr: Props, para: Props = {}) => ({ id, name: id, kind: "paragraph", basedOn: id === "Normal" ? null : "Normal", next: "Normal", quick: true, chr, para });
+  doc.styles = {
+    defaultChr: { font: d.typography.font, size, color: p.text },
+    defaultParaPresent: true,
+    defaultPara: { spaceBefore: 0, spaceAfter: 8, lineSpacing: { rule: "multiple", value: d.typography.line_height }, widowControl: true },
+    styles: [
+      style("Normal", {}), style("Title", { size: size * 2.5, bold: true, color: p.primary }, { spaceAfter: 6, keepNext: true }),
+      style("Subtitle", { size: size * 1.15, color: p.muted }, { spaceAfter: 14, keepNext: true }),
+      ...[1, 2, 3].map((level) => style(`Heading${level}`, { bold: true, size: size * [1.65, 1.3, 1.1][level - 1]!, color: level === 3 ? p.accent : p.primary }, { spaceBefore: 14, spaceAfter: 6, keepNext: true, keepLines: true, outlineLevel: level - 1 })),
+    ],
+  };
+  doc.body.push(paragraph(d.title, d, { style: "Title" }));
+  if (d.subtitle) doc.body.push(paragraph(d.subtitle, d, { style: "Subtitle" }));
+  doc.numbering = { abstracts: [], nums: [] };
+  let listId = 0;
+  const border = (color: string, width: number) => ({ style: "single", width, color });
+  for (const b of d.blocks) {
+    switch (b.type) {
+      case "heading": doc.body.push(paragraph(b.text, d, { style: `Heading${b.level}` })); break;
+      case "paragraph": doc.body.push(paragraph(b.text, d, { align: b.align ?? "left" })); break;
+      case "list": {
+        const id = ++listId;
+        doc.numbering.abstracts.push({ id, levels: [{ start: 1, format: b.ordered ? "decimal" : "bullet", text: b.ordered ? "%1." : "•", align: "left", indent: 18, hanging: 12, suffix: "tab", chr: { font: d.typography.font } }] });
+        doc.numbering.nums.push({ id, abstractId: id, startOverrides: [] });
+        doc.body.push(...b.items.map((t) => paragraph(t, d, { numbering: { num: id, level: 0 }, spaceAfter: 4 })));
+        break;
+      }
+      case "table": {
+        const ratios = b.widths ?? b.headers.map(() => 1), sum = ratios.reduce((a, v) => a + v, 0);
+        const width = dimensions(d).w - 2 * d.page.margin_pt, grid = ratios.map((v) => width * v / sum);
+        const borders = Object.fromEntries(["top", "bottom", "left", "right", "between", "inside_v"].map((key) => [key, border(p.border, 0.5)]));
+        doc.body.push({ kind: "table", grid, props: { width, fixed: true, borders, cellMargins: [7, 7, 7, 7] }, rows: [b.headers, ...b.rows].map((row, i) => ({
+          props: { header: i === 0, cantSplit: true },
+          cells: row.map((t, col) => ({ props: { width: grid[col], span: 1, shading: i === 0 ? p.primary : i % 2 === 0 ? p.surface : p.background }, blocks: [paragraph(t, d, { spaceAfter: 0 }, i === 0 ? { bold: true, color: tableHeaderText(p.primary) } : {})] })),
+        })) });
+        // Word requires a paragraph after a table.
+        doc.body.push(paragraph("", d, { spaceAfter: 6, lineSpacing: { rule: "exactly", value: 1 } }));
+        break;
+      }
+      case "callout": {
+        const blocks: NativeBlock[] = [];
+        if (b.title) blocks.push(paragraph(b.title, d, { spaceAfter: 5, keepNext: true }, { bold: true, color: p.primary }));
+        blocks.push(paragraph(b.text, d, { spaceAfter: 0 }));
+        doc.body.push({ kind: "table", grid: [dimensions(d).w - 2 * d.page.margin_pt], props: { widthPct: 100, fixed: true, cellMargins: [10, 10, 10, 10] }, rows: [{ props: { cantSplit: true }, cells: [{ props: { span: 1, shading: p.surface, borders: { left: border(p.accent, 3) } }, blocks }] }] });
+        doc.body.push(paragraph("", d, { spaceAfter: 6, lineSpacing: { rule: "exactly", value: 1 } }));
+        break;
+      }
+      case "quote":
+        doc.body.push(paragraph(b.text, d, { indentLeft: 12, borders: { left: border(p.accent, 2) } }, { italic: true }));
+        if (b.attribution) doc.body.push(paragraph(`— ${b.attribution}`, d, { indentLeft: 12 }, { color: p.muted }));
+        break;
+      case "divider": doc.body.push(paragraph("", d, { borders: { bottom: border(p.border, 0.6) }, lineSpacing: { rule: "exactly", value: 1 } })); break;
+      case "page_break": doc.body.push(paragraph("\f", d, { spaceAfter: 0 })); break;
+    }
+  }
+  doc.parts = {};
+  if (d.header) {
+    doc.parts["1"] = { kind: "header", blocks: [paragraph(d.header, d, { spaceAfter: 0 }, { size: 8, color: p.muted })] };
+    doc.lastSection.headers = { default: 1 };
+  }
+  if (d.footer || d.page_numbers) {
+    const f = paragraph(d.footer ?? "", d, { spaceAfter: 0, tabs: [{ pos: dimensions(d).w - 2 * d.page.margin_pt, align: "right" }] }, { size: 8, color: p.muted });
+    if (d.page_numbers) {
+      f.text += "\t\ufffc"; f.runs.push({ len: 4, props: { size: 8, color: p.muted } });
+      f.objects = [{ type: "field", instr: "PAGE", result: "1" }];
+    }
+    doc.parts["2"] = { kind: "footer", blocks: [f] };
+    doc.lastSection.footers = { default: 2 };
+  }
+  return doc;
+}
+
+// An honest facsimile, not an editable conversion: one full-page image anchored
+// to each physical page. No inline image line-height overflow or blank end page.
+export async function visualDocument(d: DocumentSpec, pageFiles: string[]): Promise<NativeDocument> {
+  const doc = base(d), { w, h } = dimensions(d);
+  doc.media = {};
+  doc.core.description = "Visual facsimile: Typst-rendered page images, not editable text. Original PDF and source are supplied separately.";
+  for (const [index, file] of pageFiles.entries()) {
+    const name = `page-${index + 1}.png`;
+    doc.media[name] = (await readFile(file)).toString("base64");
+    doc.body.push({ kind: "para", text: "\ufffc", runs: [{ len: 3 }],
+      props: { pageBreakBefore: index > 0, spaceBefore: 0, spaceAfter: 0, lineSpacing: { rule: "exactly", value: 1 } },
+      objects: [{ type: "image", media: name, w, h, alt: `${d.title} — page ${index + 1}. Visual copy; see the original PDF for selectable text.`, float: { wrap: "behindText", hRel: "page", vRel: "page", x: 0, y: 0 } }],
+    });
+  }
+  return doc;
+}

@@ -1,0 +1,23 @@
+{
+  "title": "A better neighborhood library",
+  "subtitle": "Community proposal · November 2026",
+  "author": "Community Working Group",
+  "palette": "ocean",
+  "header": "NEIGHBORHOOD INITIATIVE",
+  "footer": "Working draft · For community review",
+  "blocks": [
+    { "type": "heading", "level": 1, "text": "A place to learn, together" },
+    { "type": "paragraph", "text": [ { "text": "Our proposal: ", "bold": true }, { "text": "turn an underused room into a welcoming library and shared learning space. This example uses illustrative costs, not verified quotations." } ] },
+    { "type": "callout", "title": "The ambition", "text": "A quiet corner for every reader, open evenings for every learner, and a welcoming first step for every neighbor." },
+    { "type": "heading", "level": 2, "text": "What we will deliver" },
+    { "type": "list", "ordered": false, "items": [ "Accessible shelving and comfortable reading areas.", "A rotating collection chosen with residents.", "Weekly volunteer-led reading and digital skills sessions." ] },
+    { "type": "heading", "level": 2, "text": "Illustrative budget" },
+    { "type": "table", "headers": [ "Workstream", "Allocation", "Timing" ], "widths": [ 3, 1, 2 ], "rows": [ [ "Furniture & shelving", "$4,000", "Weeks 1–2" ], [ "Books & learning materials", "$2,500", "Weeks 2–3" ], [ "Access & signage", "$1,500", "Week 3" ] ] },
+    { "type": "page_break" },
+    { "type": "heading", "level": 1, "text": "From proposal to opening day" },
+    { "type": "list", "ordered": true, "items": [ "Confirm access requirements and gather resident feedback.", "Agree a transparent purchasing plan and volunteer rota.", "Open for a six-week pilot, then review usage and feedback." ] },
+    { "type": "quote", "text": "A library is not just a collection. It is an invitation to belong.", "attribution": "Illustrative project statement" },
+    { "type": "divider" },
+    { "type": "paragraph", "text": [ { "text": "Decision requested", "bold": true, "color": "primary" }, { "text": "\nApprove a resident consultation and a detailed accessibility review before any spending commitment." } ] }
+  ]
+}

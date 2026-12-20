@@ -1,0 +1,10 @@
+interface:
+  display_name: "Doculizer setup"
+  short_description: "Save and edit persistent document defaults"
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "doculizer"
+      description: "Persistent preferences and visual setup form"
+      transport: "streamable_http"
+      url: "http://localhost:3000/mcp"
