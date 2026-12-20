@@ -21,6 +21,7 @@ function paragraph(t: RichText, d: DocumentSpec, props: Props = {}, chr: Props =
     runs: ss.map((s) => ({ len: Buffer.byteLength(s.text, "utf8"), props: {
       ...chr, ...(s.bold ? { bold: true } : {}), ...(s.italic ? { italic: true } : {}),
       ...(s.code ? { font: "DejaVu Sans Mono" } : {}),
+      ...(s.script ? { vertAlign: s.script === "sub" ? "subscript" : "superscript" } : {}),
       ...(s.color ? { color: palette[s.color] } : {}),
       ...(s.link ? { link: s.link, underline: "single", color: palette.accent } : {}),
     } })), props: { style: "Normal", ...props }, mark: chr,

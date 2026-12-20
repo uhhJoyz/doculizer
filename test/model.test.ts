@@ -43,6 +43,17 @@ test("custom palette and rich text map to native WordCraft properties; runs use 
   assert.equal(para.runs[1]!.props?.link, "https://example.com");
 });
 
+test("subscript and superscript spans render with Typst sub/super and WordCraft vertAlign", () => {
+  const text = [{ text: "H" }, { text: "2", script: "sub" }, { text: "O, x" }, { text: "2", script: "super", bold: true }];
+  assert.equal(documentSchema.safeParse({ ...sample(), blocks: [{ type: "paragraph", text: [{ text: "2", script: "subscript" }] }] }).success, false);
+  const spec = documentSchema.parse({ ...sample(), blocks: [{ type: "paragraph", text }] });
+  const typ = makeTypst(spec);
+  assert.ok(typ.includes('text("H") + sub(text("2")) + text("O, x") + strong(super(text("2")))'), typ);
+  const para = editableDocument(spec).body[1] as NativePara;
+  assert.deepEqual(para.runs.map((r) => r.props?.vertAlign), [undefined, "subscript", undefined, "superscript"]);
+  assert.equal(para.runs[3]!.props?.bold, true);
+});
+
 test("image blocks need a path and alt text, have bounded width and count, and render in Typst and Word", () => {
   const image = { type: "image", path: "/pictures/logo.svg", alt: "Library logo" };
   assert.deepEqual(documentSchema.parse({ ...sample(), blocks: [image] }).blocks[0], { ...image, width_pct: 100, align: "center" });

@@ -7,6 +7,7 @@ function rich(t: RichText, d: DocumentSpec): string {
   return spans(t).map((s) => {
     let content = `text(${quote(s.text)})`;
     if (s.code) content = `text(font: "DejaVu Sans Mono", ${content})`;
+    if (s.script) content = `${s.script}(${content})`;
     if (s.bold) content = `strong(${content})`;
     if (s.italic) content = `emph(${content})`;
     if (s.color) content = `text(fill: rgb(${quote(p[s.color])}), ${content})`;

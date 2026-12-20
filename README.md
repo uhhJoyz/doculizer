@@ -10,8 +10,9 @@ Everything runs locally. The package bundles its MCP server, a Node.js runtime, 
 - Post-install setup with a visual swatch form, persistent editable defaults, and a conversational fallback when the host has no UI.
 - Saved brightness and black/white background become a complete contrast-checked palette when no explicit document palette is supplied. Per-document overrides never implicitly change saved defaults.
 - A learned color vocabulary: whenever the user's meaning for a color word ("bright", "muted", "earthy"…) differs from ChatGPT's, the term, its meaning and matching hex examples are recorded and applied in later conversations.
-- Configurable font, size, line spacing, page size/orientation, margins, headers, footers and page numbers.
-- Rich-text paragraphs, three heading levels, lists, tables, callouts, quotes, dividers and page breaks.
+- Configurable font, size, line spacing, page size (A4 by default, US Letter for US/Canada users) and orientation, margins, author metadata, headers, footers and page numbers.
+- Rich-text paragraphs, three heading levels, lists, tables, callouts, quotes, dividers and page breaks. Text spans can be bold, italic, code, colored, linked, or subscript/superscript (Typst `sub`/`super`, Word `w:vertAlign`) for formulas, exponents, footnote markers and ordinals instead of Unicode look-alike characters.
+- Every page is checked before delivery: `design_document` returns page 1 and the page count, and `get_page_preview` returns any other page so ChatGPT can catch overflow, awkward breaks, stranded headings, image gaps and empty trailing pages.
 - Images: PNG, JPEG or SVG image blocks with alt text, captions, width and alignment. ChatGPT draws artwork with the bundled VectorCraft tools and falls back to its built-in image generation only for art styles vector drawing can't recreate.
 - Typst PDF, `.typ` source and JSON specification; an inline MCP Apps page-preview card.
 - Immutable designs, revisions by re-rendering a modified specification, and export of the **existing** design without rewriting its content.
@@ -61,7 +62,7 @@ Where images come from follows the saved image source unless the user asks other
 | Bring your own | Asks for the user's image files first; offers to draw one if they have none. |
 | Internet stock photos | Explains that stock search isn't available, then offers the user's files or a drawn image. |
 
-VectorCraft (`vectorcraft-cli mcp`, v0.26.0) is the plugin's second MCP server. [`src/vectorcraft.ts`](src/vectorcraft.ts) starts it without a window and confined to the image folder: it can read and write nothing else, and `agent_folders` reports that folder. Its 34 tools include `draw_shape`, `draw_path`, `add_text`, `set_paint`, `pathfinder`, `apply_effect`, `create_graph`, `render_preview` and `export`; see [VectorCraft's MCP reference](https://github.com/storytold/vectorcraft/blob/master/docs/mcp.md). The [document-design skill](skills/document-design/SKILL.md) tells ChatGPT how to size, draw, check and export artwork in the document's palette.
+VectorCraft (`vectorcraft-cli mcp`, v0.26.0) is the plugin's second MCP server. [`src/vectorcraft.ts`](src/vectorcraft.ts) starts it without a window and confined to the image folder: it can read and write nothing else, and `agent_folders` reports that folder. Its 34 tools include `draw_shape`, `draw_path`, `add_text`, `set_paint`, `pathfinder`, `apply_effect`, `create_graph`, `render_preview` and `export`; see [VectorCraft's MCP reference](https://github.com/storytold/vectorcraft/blob/master/docs/mcp.md). The document-design skill's [images reference](skills/document-design/reference/images.md) tells ChatGPT how to size, draw, check and export artwork in the document's palette.
 
 ## Build the plugin
 
@@ -78,7 +79,7 @@ This writes `build/doculizer-<target>/`, the complete plugin folder (about 460 M
 .codex-plugin/plugin.json  manifest, generated from the repository's plugin.json
 .mcp.json                  the two MCP servers
 scripts/launch.cmd|.sh     starts a server with the bundled runtime
-skills/
+skills/                   document-design (SKILL.md plus reference/*.md read on demand) and setup
 server/index.mjs          bundled Doculizer MCP server (one file, no node_modules)
 server/vectorcraft.mjs    launcher for VectorCraft's MCP server
 runtime/node[.exe]        Node.js 26.15.1
@@ -103,7 +104,7 @@ The package uses the Codex manifest layout that ChatGPT Desktop's own bundled pl
 
 macOS/Linux packages use `/bin/sh ./scripts/launch.sh` instead. The repository's root [`plugin.json`](plugin.json) stays the source for the manifest's name, version, onboarding skill and interface.
 
-Then smoke-test the built folder with its own runtime. This launches both servers exactly as `.mcp.json` tells Desktop to, draws and exports a banner with VectorCraft, and designs, exports, previews and saves a real two-page document containing it, all in temporary folders:
+Then smoke-test the built folder with its own runtime. This launches both servers exactly as `.mcp.json` tells Desktop to, checks the skill reference files shipped, draws and exports a banner with VectorCraft, and designs, previews page by page, exports and saves a real multi-page document containing it and a subscript/superscript paragraph, all in temporary folders:
 
 ```sh
 build/doculizer-linux-x64/runtime/node build/smoke.mjs build/doculizer-linux-x64
@@ -153,7 +154,7 @@ Publishing a plugin with a local MCP server to OpenAI's public directory is limi
 
 Saved files use the document title as a portable file name (`Title.pdf`, `Title (visual).docx`, `Title (editable).docx`) and get a numbered suffix instead of overwriting. If Windows redirects Documents (for example to OneDrive), name the folder explicitly or set `DOCULIZER_OUTPUT_DIR`.
 
-Internal designs (PDF, page images, exports) are kept for 7 days for revisions and exports, then removed; saved files and preferences are never removed. Defaults: 20 pages, 300 blocks, 180,000 serialized characters, two concurrent render jobs, 60-second timeout per CLI invocation and 100 stored designs. Override with `DOCUMENT_TTL_HOURS`, `MAX_PAGES`, `MAX_DOCUMENTS`, `RENDER_DPI`, `MAX_CONCURRENT_JOBS` and `PROCESS_TIMEOUT_MS`. Documents are never uploaded anywhere; WordCraft's preferences/logging are disabled for rendering subprocesses.
+Internal designs (PDF, page images, exports) are kept for 7 days for revisions and exports, then removed; saved files and preferences are never removed. Defaults: 20 pages, 300 blocks, 180,000 serialized characters, one page image per `design_document` or `get_page_preview` result, two concurrent render jobs, 60-second timeout per CLI invocation and 100 stored designs. Override with `DOCUMENT_TTL_HOURS`, `MAX_PAGES`, `MAX_DOCUMENTS`, `RENDER_DPI`, `MAX_CONCURRENT_JOBS` and `PROCESS_TIMEOUT_MS`. Documents are never uploaded anywhere; WordCraft's preferences/logging are disabled for rendering subprocesses.
 
 ## Tools
 
@@ -164,7 +165,8 @@ Internal designs (PDF, page images, exports) are kept for 7 days for revisions a
 | `save_preferences` | Save all four versioned choices only after explicit user Save/confirmation |
 | `record_color_term` | Record what a color word means to the user whenever it differed from the agent's interpretation |
 | `get_design_options` | Saved defaults/output, recorded color terms, shared swatches, resolved default palette, image folder, fonts, blocks and export tradeoffs |
-| `design_document` | Render a validated specification with Typst; return a page preview and `document_key` |
+| `design_document` | Render a validated specification with Typst; return `document_key`, `page_count` and a page-1 preview |
+| `get_page_preview` | Return one page of a design (`{ document_key, page }`) as an image plus `{ page, page_count }`, so every page is checked before delivery |
 | `get_document` | Retrieve a design's specification, exports and saveable files |
 | `export_docx` | Use WordCraft to export an existing design as `visual` or `editable` |
 | `save_files` | Copy the delivered PDF/DOCX (and optionally `.typ`/spec) to the chat's outputs folder or another folder; returns absolute paths for the reply's download links |
@@ -193,7 +195,7 @@ npm run demo                      # writes a sample proposal and both Word expor
 npx @modelcontextprotocol/inspector npx tsx src/index.ts   # interactive tool testing
 ```
 
-The regular suite covers schema validation, local configuration and bundled-tool discovery, preference and color-term persistence/errors/private writes, swatch invariants, setup bridge/save behavior, legible default palettes, explicit overrides, text escaping, UTF-8 run lengths, document capabilities, safe file names and non-overwriting saves, image validation (absolute paths, content sniffing, size limits) and rendering, MCP tool calls and both widgets. The integration suite generates real PDFs/DOCX, inspects OOXML, verifies multipage/landscape and saved dark-palette exports, places real SVG and PNG images in the PDF and both Word modes, exercises renderer failures, and drives the real stdio server. CI runs both on Ubuntu, using the packaged Linux tools.
+The regular suite covers schema validation, local configuration and bundled-tool discovery, preference and color-term persistence/errors/private writes, swatch invariants, setup bridge/save behavior, legible default palettes, explicit overrides, text escaping, subscript/superscript spans in Typst and WordCraft's native model, UTF-8 run lengths, document capabilities, safe file names and non-overwriting saves, image validation (absolute paths, content sniffing, size limits) and rendering, MCP tool calls including page-preview bounds, both widgets, and that every relative link in the skills resolves and every skill reference file is linked. The integration suite generates real PDFs/DOCX, inspects OOXML (including `w:vertAlign`), verifies multipage/landscape and saved dark-palette exports, places real SVG and PNG images in the PDF and both Word modes, exercises renderer failures, and drives the real stdio server, previewing each page of a two-page design. CI runs both on Ubuntu, using the packaged Linux tools.
 
 For visual exports, every page must have the same raster dimensions, ≤1% normalized mean RGB error overall and ≤6% on the union of foreground pixels. The foreground check avoids approving mostly-white pages with missing text. Those thresholds check WordCraft rendering only, not all Word implementations.
 
@@ -203,6 +205,7 @@ See [`test/chatgpt-evaluation.md`](test/chatgpt-evaluation.md) for **Desktop** i
 
 - That MCP Apps UI (setup swatch form, preview card) renders for a local stdio server, and that the card accepts `data:` images.
 - The skill dependency format for a bundled stdio server (`agents/openai.yaml` names the server without a URL).
+- That the agent opens the document-design skill's `reference/*.md` files on demand from the installed plugin folder (they ship beside `SKILL.md`).
 - That ChatGPT's built-in image generation in a local thread leaves a file the agent can pass as an image `path`.
 - macOS builds: Gatekeeper may quarantine the bundled binaries when copied from another machine.
 

@@ -48,6 +48,7 @@ test("literal hostile-looking text compiles safely; custom palette, Letter lands
     const input = { ...sample(), title: "Literal text & custom palette", page: { size: "letter", orientation: "landscape" }, palette: { primary: "#312456", accent: "#BA3862", text: "#202020", muted: "#555555", surface: "#FAECF0", background: "#FFFDF5", border: "#DACAD0" }, blocks: [
       { type: "paragraph", text: '#read("/etc/passwd") #panic("must not execute") [brackets] \\ "quoted"' },
       { type: "paragraph", text: [{ text: "café 😀 — linked", bold: true, italic: true, link: "https://example.com/?a=1&b=2" }] },
+      { type: "paragraph", text: [{ text: "H" }, { text: "2", script: "sub" }, { text: "O and E = mc" }, { text: "2", script: "super" }] },
     ] };
     const { record, documentKey } = await service.design(input);
     assert.equal(record.pages, 1);
@@ -57,6 +58,9 @@ test("literal hostile-looking text compiles safely; custom palette, Letter lands
     assert.ok(text.includes("café 😀")); assert.ok(text.includes('#read("/etc/passwd")'));
     const zip = unzipSync(await readFile(join(dir, e.info.file)));
     assert.ok(strFromU8(zip["word/_rels/document.xml.rels"]!).includes("https://example.com/?a=1&amp;b=2"));
+    const xml = strFromU8(zip["word/document.xml"]!);
+    assert.match(xml, /<w:vertAlign w:val="subscript"\/>(?:(?!<\/w:r>).)*<w:t[^>]*>2<\/w:t>/s, "subscript 2 in H2O");
+    assert.match(xml, /<w:vertAlign w:val="superscript"\/>(?:(?!<\/w:r>).)*<w:t[^>]*>2<\/w:t>/s, "superscript exponent");
     const limited = new DocumentService({ ...cfg, maxPages: 1 });
     const dirsBefore = (await import("node:fs/promises")).readdir(cfg.dataDir);
     await assert.rejects(limited.design({ ...sample(), blocks: [{ type: "paragraph", text: "one" }, { type: "page_break" }, { type: "paragraph", text: "two" }] }), /page limit/);
@@ -79,14 +83,20 @@ test("the stdio server creates a real design, exports it and saves the DOCX to t
   const env = { ...process.env as Record<string, string>, DATA_DIR: cfg.dataDir, DOCULIZER_OUTPUT_DIR: cfg.outputDir, TYPST_BIN: cfg.typst, WORDCRAFT_BIN: cfg.wordcraft };
   try {
     await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", "tsx", "src/index.ts"], env, stderr: "ignore" }));
-    const designed = await client.callTool({ name: "design_document", arguments: { document: { title: "Stdio transport proof", blocks: [{ type: "paragraph", text: "A real Typst document from an MCP request." }] } } });
+    const designed = await client.callTool({ name: "design_document", arguments: { document: { title: "Stdio transport proof", blocks: [{ type: "paragraph", text: "A real Typst document from an MCP request." }, { type: "page_break" }, { type: "paragraph", text: "Page two." }] } } });
     assert.notEqual(designed.isError, true);
     const design = designed.structuredContent as Record<string, unknown>;
-    assert.equal(design.page_count, 1);
-    assert.ok((designed.content as { type: string }[]).some((c) => c.type === "image"));
+    assert.equal(design.page_count, 2); assert.match(String(design.preview), /check page 2 with get_page_preview/);
+    const pngs = (reply: Record<string, unknown>) => (reply.content as { type: string; data?: string }[]).filter((c) => c.type === "image").map((c) => PNG.sync.read(Buffer.from(c.data!, "base64")));
+    assert.equal(pngs(designed).length, 1);
+    const second = await client.callTool({ name: "get_page_preview", arguments: { document_key: design.document_key, page: 2 } });
+    assert.deepEqual(second.structuredContent, { page: 2, page_count: 2 });
+    const [page2] = pngs(second);
+    assert.ok(Math.abs(page2!.width - 595.276 / 72 * cfg.dpi) <= 1, "A4 page rendered at the configured DPI");
+    assert.equal((await client.callTool({ name: "get_page_preview", arguments: { document_key: design.document_key, page: 3 } })).isError, true);
     const exported = await client.callTool({ name: "export_docx", arguments: { document_key: design.document_key, mode: "visual" } });
     assert.notEqual(exported.isError, true);
-    assert.match((exported.structuredContent as { export: { verification: string } }).export.verification, /All 1 pages checked/);
+    assert.match((exported.structuredContent as { export: { verification: string } }).export.verification, /All 2 pages checked/);
     const saved = await client.callTool({ name: "save_files", arguments: { document_key: design.document_key, files: ["docx_visual"] } });
     const path = (saved.structuredContent as { saved: { path: string }[] }).saved[0]!.path;
     assert.equal(path, join(cfg.outputDir, "Stdio transport proof (visual).docx"));

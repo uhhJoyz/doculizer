@@ -134,10 +134,14 @@ export class DocumentService {
       saveable_files: SAVE_FILE_KINDS.filter((file) => { const mode = SAVE_FILES[file].mode; return !mode || record.exports[mode]; }),
     };
   }
+  // One rendered page as PNG bytes; pages are numbered from 1.
+  async pageImage(record: SavedDocument, page: number): Promise<Buffer> {
+    if (!Number.isInteger(page) || page < 1 || page > record.pages) throw new ToolError(`Page ${page} does not exist: this design has ${record.pages} page(s).`);
+    return readFile(join(this.store.dir(record.id), `page-${page}.png`));
+  }
   // Page images as data URLs for the preview card; returned outside the model's view.
   async previews(record: SavedDocument): Promise<string[]> {
-    const dir = this.store.dir(record.id);
-    return Promise.all(Array.from({ length: record.pages }, async (_, i) => `data:image/png;base64,${(await readFile(join(dir, `page-${i + 1}.png`))).toString("base64")}`));
+    return Promise.all(Array.from({ length: record.pages }, async (_, i) => `data:image/png;base64,${(await this.pageImage(record, i + 1)).toString("base64")}`));
   }
   // Copy final deliverables out of the internal job directory. Existing user files
   // are never overwritten; a numbered name is chosen instead.

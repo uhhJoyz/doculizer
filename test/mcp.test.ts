@@ -23,7 +23,11 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
   const { client, close } = await connect(service);
   try {
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "export_docx", "get_design_options", "get_document", "get_preferences", "record_color_term", "save_files", "save_preferences", "show_document", "show_onboarding"]);
+    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "export_docx", "get_design_options", "get_document", "get_page_preview", "get_preferences", "record_color_term", "save_files", "save_preferences", "show_document", "show_onboarding"]);
+    const pageTool = tools.tools.find((t) => t.name === "get_page_preview")!;
+    assert.deepEqual(pageTool.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
+    assert.deepEqual(pageTool.inputSchema.required, ["page"], "document_key is one of the alternative page sources");
+    assert.match(tools.tools.find((t) => t.name === "design_document")!.description!, /page_count[\s\S]*get_page_preview/);
     assert.equal(tools.tools.find((t) => t.name === "design_document")?.annotations?.readOnlyHint, false);
     const exportTool = tools.tools.find((t) => t.name === "export_docx")!;
     assert.equal(exportTool.annotations?.idempotentHint, true);
@@ -61,6 +65,25 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     const previews = ["png-1", "png-2"].map((data) => `data:image/png;base64,${Buffer.from(data).toString("base64")}`);
     assert.deepEqual(shown._meta, { "doculizer/previews": previews });
     assert.ok(!JSON.stringify(shown.content).includes("base64"), "page images stay out of the model's view");
+
+    const page = await client.callTool({ name: "get_page_preview", arguments: { document_key: documentKey, page: 2 } });
+    assert.deepEqual(page.structuredContent, { page: 2, page_count: 2 });
+    assert.deepEqual((page.content as { type: string }[])[1], { type: "image", mimeType: "image/png", data: Buffer.from("png-2").toString("base64") });
+    for (const [args, message] of [
+      [{ document_key: documentKey, page: 3 }, /Page 3 does not exist: this design has 2 page/],
+      [{ document_key: documentKey, page: 0 }, /page/], [{ document_key: documentKey, page: 1.5 }, /page/],
+      [{ document_key: documentKey, page: cfg.maxPages + 1 }, /page/],
+      [{ page: 1 }, /document_key/], [{ document_key: `${"a".repeat(32)}.${"b".repeat(64)}`, page: 1 }, /Unknown or expired/],
+    ] as const) {
+      const reply = await client.callTool({ name: "get_page_preview", arguments: args });
+      assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
+    }
+    service.design = async () => ({ record, documentKey });
+    const designed = await client.callTool({ name: "design_document", arguments: { document: { title: "Two pages", blocks: [{ type: "paragraph", text: "body" }] } } });
+    const design = designed.structuredContent as Record<string, unknown>;
+    assert.equal(design.page_count, 2);
+    assert.match(String(design.preview), /^Page 1 of 2 shown\. Before delivering, check page 2 with get_page_preview/);
+    assert.equal((designed.content as { data?: string }[])[1]!.data, Buffer.from("png-1").toString("base64"));
   } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 

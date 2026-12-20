@@ -20,6 +20,7 @@ const role = z.enum(["primary", "accent", "text", "muted"]);
 export const spanSchema = z.object({
   text, bold: z.boolean().optional(), italic: z.boolean().optional(),
   code: z.boolean().optional(), color: role.optional(),
+  script: z.enum(["sub", "super"]).optional().describe("Subscript or superscript: chemical formula digits, exponents, footnote markers, ordinals. Never use Unicode subscript/superscript characters instead"),
   link: z.url().refine((s) => /^https?:\/\//i.test(s), "Only HTTP(S) links are supported").optional(),
 }).strict();
 export const richTextSchema = z.union([text, z.array(spanSchema).min(1).max(200)]);

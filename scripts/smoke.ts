@@ -7,7 +7,7 @@
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { unzipSync } from "fflate";
+import { strFromU8, unzipSync } from "fflate";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import proposal from "../examples/proposal.json" with { type: "json" };
@@ -39,7 +39,8 @@ try {
   await Promise.all([doculizer.ready, vectorcraft.ready]);
   const docs = doculizer.client, art = vectorcraft.client;
   const tools = (await docs.listTools()).tools.map((t) => t.name).sort(), artTools = (await art.listTools()).tools.map((t) => t.name);
-  check(tools.length === 10 && tools.includes("save_files"), `unexpected tools: ${tools}`);
+  check(tools.length === 11 && tools.includes("save_files") && tools.includes("get_page_preview"), `unexpected tools: ${tools}`);
+  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
   check(["draw_shape", "export", "render_preview"].every((t) => artTools.includes(t)), `VectorCraft tools missing: ${artTools}`);
   step(`connected; ${tools.length} Doculizer tools, ${artTools.length} VectorCraft tools`);
   check((await call(docs, "get_preferences")).structuredContent.status === "not_configured", "fresh data dir should be unconfigured");
@@ -62,12 +63,17 @@ try {
   check(outside.isError, "VectorCraft must not write outside the image folder");
   step("VectorCraft drew and exported a banner SVG");
 
-  const document = { ...proposal, blocks: [proposal.blocks[0], { type: "image", path: banner, alt: "Library banner", caption: "Drawn in VectorCraft", width_pct: 50 }, ...proposal.blocks.slice(1)] };
+  const formula = { type: "paragraph", text: [{ text: "Air quality target: CO" }, { text: "2", script: "sub" }, { text: " below 800 ppm, 10" }, { text: "3", script: "super" }, { text: " visitors a day." }] };
+  const document = { ...proposal, blocks: [proposal.blocks[0], { type: "image", path: banner, alt: "Library banner", caption: "Drawn in VectorCraft", width_pct: 50 }, formula, ...proposal.blocks.slice(1)] };
   const designed = await call(docs, "design_document", { document });
   const key = designed.structuredContent.document_key as string, pages = designed.structuredContent.page_count as number;
   check(pages >= 2, "proposal should be at least two pages");
   check(designed.content.some((c) => c.type === "image"), "design should return a preview image");
-  step(`designed ${pages}-page proposal with the banner, using Typst`);
+  for (let page = 2; page <= pages; page++) {
+    const shownPage = await call(docs, "get_page_preview", { document_key: key, page });
+    check(shownPage.structuredContent.page === page && shownPage.content.some((c) => c.type === "image"), `page ${page} preview missing`);
+  }
+  step(`designed ${pages}-page proposal with the banner, using Typst; previewed every page`);
   const visual = (await call(docs, "export_docx", { document_key: key, mode: "visual" })).structuredContent.export;
   check(new RegExp(`All ${pages} pages checked`).test(visual.verification), visual.verification);
   step(`visual Word export: ${visual.verification}`);
@@ -77,6 +83,8 @@ try {
   for (const { path } of saved) check(path.startsWith(output) && (await stat(path)).size > 1000, `bad saved file ${path}`);
   const editable = unzipSync(await readFile(saved.find((s) => s.file === "docx_editable")!.path));
   check(Object.keys(editable).some((k) => k.startsWith("word/media/")), "editable DOCX should contain the banner");
+  const xml = strFromU8(editable["word/document.xml"]!);
+  check(xml.includes('<w:vertAlign w:val="subscript"/>') && xml.includes('<w:vertAlign w:val="superscript"/>'), "editable DOCX should keep subscript and superscript");
   const again = (await call(docs, "save_files", { document_key: key, files: ["pdf"] })).structuredContent.saved[0].path as string;
   check(again !== saved[0]!.path && again.includes("(2)"), `second save should not overwrite: ${again}`);
   step(`saved: ${saved.map((s) => s.path).join(", ")}`);
