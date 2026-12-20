@@ -52,7 +52,8 @@ export const onboardingWidget = `<!doctype html>
   <fieldset disabled><legend>Would you like a black or white background on your documents?</legend><div class="options">${radios("background", BACKGROUND_CHOICES.map((choice) => ({ ...choice, label: choice.id === "custom" ? "Custom: you tell me" : choice.label })))}</div>
     <div id="custom-background" hidden><label for="custom-text">Your custom background</label><textarea id="custom-text" rows="3" maxlength="500" placeholder="For example: warm ivory or #FFF8E7" disabled></textarea><p class="hint">Describe a color or background, up to 500 characters.</p></div>
   </fieldset>
-  <fieldset disabled><legend>Do you want to save your results as...</legend><div class="options">${radios("output", OUTPUT_CHOICES)}</div></fieldset>
+  <fieldset disabled><legend>Do you want to save your results as...</legend><div class="options">${radios("output", OUTPUT_CHOICES)}</div>
+    <p class="hint">Both attaches a PDF and an editable Word file to each finished document.</p></fieldset>
   <button id="save" type="button" disabled>Save</button>
 </form>
 <script>

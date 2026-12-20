@@ -15,18 +15,18 @@ Everything runs locally. The package bundles its MCP server, a Node.js runtime, 
 - Images: PNG, JPEG or SVG image blocks with alt text, captions, width and alignment. ChatGPT draws artwork with the bundled VectorCraft tools and falls back to its built-in image generation only for art styles vector drawing can't recreate.
 - Typst PDF, `.typ` source and JSON specification; an inline MCP Apps page-preview card.
 - Immutable designs, revisions by re-rendering a modified specification, and export of the **existing** design without rewriting its content.
-- Final files saved to `Documents/Doculizer` (or a folder the user names), never overwriting existing files; bounded rendering and expiring internal design storage.
+- Finished documents attached to the chat as a PDF plus an editable Word file (saved into the chat's `outputs` folder in ChatGPT Desktop, otherwise `Documents/Doculizer`), never overwriting existing files; bounded rendering and expiring internal design storage.
 
 ### The fidelity tradeoff
 
 | Export | Appearance | Editable text? |
 | --- | --- | --- |
-| **Visual** (default) | Full-page Typst PNGs anchored at the original page size; every page checked against WordCraft's rendering | **No** — this is an image-based facsimile |
-| **Editable** | Same content, palette, page settings, typography, tables and lists, generated from the same specification | **Yes**, but line breaks, spacing and pagination can differ |
+| **Editable** (attached by default) | Same content, palette, page settings, typography, tables, lists and images, generated from the same specification | **Yes**, but line breaks, spacing and pagination can differ |
+| **Visual** (on request) | Full-page Typst PNGs anchored at the original page size; every page checked against WordCraft's rendering | **No** — this is an image-based facsimile |
 
 **There is no claim of lossless arbitrary Typst-to-editable-Word conversion.** Visual mode sacrifices text editing, searching, clickable links and text accessibility to preserve appearance. Images default to 144 DPI; the PDF remains the authoritative, selectable-text design. Verification uses WordCraft's renderer, **not Microsoft Word**. Review in the recipient's Word client before sharing.
 
-In both modes the final `.docx` is written by `wordcraft-cli convert`, using WordCraft's native JSON document model. No Pandoc or substitute DOCX writer is used. Saved Word/Both output is standing permission to export, but **does not choose editability**: ChatGPT must explain/resolve that tradeoff before export. Word-only delivery saves the DOCX only; the PDF still exists as an internal pipeline input. Both saves PDF and DOCX. An explicit one-document request wins without changing saved choices.
+In both modes the final `.docx` is written by `wordcraft-cli convert`, using WordCraft's native JSON document model. No Pandoc or substitute DOCX writer is used. Each finished document is attached as the PDF plus an editable Word file unless the saved output is PDF-only or Word-only or the user asks otherwise for that document; a one-off request never changes the saved choice. The visual Word file is made only when the user asks for a copy that looks exactly like the PDF, after ChatGPT explains that it is image-based. For Word-only delivery the PDF still exists as an internal pipeline input.
 
 ## Setup and saved defaults
 
@@ -39,7 +39,7 @@ The form asks four questions:
 | How would you like to source images? | Bring your own / Internet stock photos (found by the agent) / Generated images |
 | Which colors make you think "Bright"? | Vivid / Bright / Soft, shown as actual swatches |
 | Would you like a black or white background on your documents? | Black / White / Custom: you tell me (conditional color/description field) |
-| Do you want to save your results as... | PDF / Word / Both |
+| Do you want to save your results as... | PDF / Word / Both (Both, the default when unset, attaches a PDF and an editable Word file) |
 
 Brightness uses **three horizontally compared vertical stacks** of six color boxes: red, amber, green, cyan, blue and violet. Each horizontal row keeps the same hue, comparing high saturation/medium lightness (Vivid), high saturation/high lightness (Bright), and low saturation/high lightness (Soft). The form uses real colors, native radios and visible keyboard focus/selection, supports light/dark mode, and retains the comparison at narrow widths. A host without UI can use `get_preferences` / `save_preferences` conversationally; it must collect all explicit choices and confirm the complete values before saving.
 
@@ -145,7 +145,7 @@ Publishing a plugin with a local MCP server to OpenAI's public directory is limi
 
 | What | Where | Override |
 | --- | --- | --- |
-| Saved files | `~/Documents/Doculizer`, or an absolute folder the user names | `DOCULIZER_OUTPUT_DIR` |
+| Saved files | The chat's `outputs` folder when ChatGPT Desktop names one (so the files attach to the chat), else `~/Documents/Doculizer`, or an absolute folder the user names | `DOCULIZER_OUTPUT_DIR` (default folder) |
 | Images drawn by VectorCraft | `images` inside the data folder below; reported as `image_folder` by `get_design_options` | follows `DATA_DIR` |
 | Preferences, color terms, internal designs | Windows `%LOCALAPPDATA%\Doculizer`; macOS `~/Library/Application Support/Doculizer`; Linux `$XDG_DATA_HOME/doculizer` (default `~/.local/share/doculizer`) | `DATA_DIR` |
 | Typst / WordCraft / VectorCraft | Bundled `tools/`, else `typst` / `wordcraft-cli` / `vectorcraft-cli` on `PATH` | `TYPST_BIN`, `WORDCRAFT_BIN`, `VECTORCRAFT_BIN` |
@@ -167,7 +167,7 @@ Internal designs (PDF, page images, exports) are kept for 7 days for revisions a
 | `design_document` | Render a validated specification with Typst; return a page preview and `document_key` |
 | `get_document` | Retrieve a design's specification, exports and saveable files |
 | `export_docx` | Use WordCraft to export an existing design as `visual` or `editable` |
-| `save_files` | Copy the final PDF/DOCX (and optionally `.typ`/spec) to the user's folder; returns absolute paths |
+| `save_files` | Copy the delivered PDF/DOCX (and optionally `.typ`/spec) to the chat's outputs folder or another folder; returns absolute paths for the reply's download links |
 | `show_document` | Render an MCP Apps preview card with every page |
 
 Omit `palette` to use saved brightness/background defaults (ocean if unconfigured). Custom background descriptions must first be resolved to a full concrete palette. An explicit built-in name or all seven roles overrides saved colors, without changing the saved file:

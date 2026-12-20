@@ -25,7 +25,9 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     const tools = await client.listTools();
     assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "export_docx", "get_design_options", "get_document", "get_preferences", "record_color_term", "save_files", "save_preferences", "show_document", "show_onboarding"]);
     assert.equal(tools.tools.find((t) => t.name === "design_document")?.annotations?.readOnlyHint, false);
-    assert.equal(tools.tools.find((t) => t.name === "export_docx")?.annotations?.idempotentHint, true);
+    const exportTool = tools.tools.find((t) => t.name === "export_docx")!;
+    assert.equal(exportTool.annotations?.idempotentHint, true);
+    assert.equal((exportTool.inputSchema.properties?.mode as { default?: string }).default, "editable", "deliveries use the editable Word file");
     const save = tools.tools.find((t) => t.name === "save_files")!;
     assert.deepEqual(save.annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
     assert.deepEqual(save.inputSchema.required?.sort(), ["document_key", "files"]);
@@ -165,12 +167,14 @@ test("MCP options expose saved defaults/output and preserve omitted palettes thr
     const absent = await options();
     assert.deepEqual(absent.saved_defaults, { status: "not_configured", preferences: null });
     assert.equal(absent.output_preference, null); assert.equal(absent.default_palette, null);
+    assert.deepEqual(absent.delivery, ["pdf", "docx_editable"], "no saved output attaches both");
     assert.equal((absent.brightness_choices as unknown[]).length, 3);
     for (const output of ["pdf", "word", "both"] as const) {
       const saved = await service.preferences.save({ version: 1, image_source: "stock", brightness: "soft", background: { kind: "black" }, output });
       const result = await options();
       assert.deepEqual(result.saved_defaults, { status: "configured", preferences: saved });
       assert.equal(result.output_preference, output);
+      assert.deepEqual(result.delivery, { pdf: ["pdf"], word: ["docx_editable"], both: ["pdf", "docx_editable"] }[output]);
       assert.deepEqual(result.default_palette, defaultPalette(saved));
       assert.equal(result.requires_palette_resolution, false);
     }
