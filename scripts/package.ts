@@ -1,6 +1,6 @@
 // Build a self-contained desktop plugin for one OS/CPU: the bundled MCP server,
-// a Node runtime, Typst and its vetted packages, the WordCraft CLI and the
-// default fonts. Every download is verified by SHA-256 before use and cached
+// a Node runtime, Typst and its vetted packages, the WordCraft CLI, pdf.js's
+// data files and the default fonts. Every download is verified by SHA-256 before use and cached
 // under .cache/downloads.
 //
 //   npm run package -- [win32-x64|win32-arm64|linux-x64|linux-arm64|darwin-arm64|darwin-x64]
@@ -165,6 +165,15 @@ for (const pkg of [...packages].sort()) {
   licenses.push(`## ${pkg.slice(pkg.lastIndexOf("node_modules/") + "node_modules/".length)}\n\n${license ? await readFile(join(pkg, license), "utf8") : "See the package's published license."}`);
 }
 await writeFile(join(out, "notices", "server-dependencies.md"), `# Bundled server dependencies\n\n${licenses.join("\n\n")}\n`);
+// pdf.js (bundled into the server) reads its standard fonts, CMaps, CMYK color
+// profile and image decoders (wasm) from files at run time: pdfjs/ holds them,
+// from the npm package verified by package-lock.json, each folder with its license.
+const pdfjsData = resolve("node_modules", "pdfjs-dist");
+for (const dir of ["standard_fonts", "cmaps", "iccs", "wasm"]) {
+  await cp(join(pdfjsData, dir), join(out, "pdfjs", dir), { recursive: true });
+  await mkdir(join(out, "notices", "pdfjs", dir), { recursive: true });
+  for (const name of (await readdir(join(pdfjsData, dir))).filter((f) => /^LICEN[CS]E/i.test(f))) await copyFile(join(pdfjsData, dir, name), join(out, "notices", "pdfjs", dir, name));
+}
 
 // ChatGPT Desktop's runtime (Codex 0.179) starts a plugin's MCP servers only from
 // the Codex manifest layout its own bundled plugins use: .codex-plugin/plugin.json

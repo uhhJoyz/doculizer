@@ -4,7 +4,8 @@ import { DocumentService } from "./service.js";
 import { createMcpServer } from "./mcp.js";
 
 // Launched by the desktop host over stdio. Stdout carries MCP messages only;
-// diagnostics go to stderr.
+// diagnostics go to stderr, including any a bundled library (pdf.js) logs.
+console.log = console.info = console.debug = console.error;
 const cfg = config();
 const service = new DocumentService(cfg);
 await service.init();

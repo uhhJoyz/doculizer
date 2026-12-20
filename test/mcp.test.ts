@@ -9,6 +9,7 @@ import { createMcpServer } from "../src/mcp.js";
 import { DocumentService } from "../src/service.js";
 import { defaultPalette } from "../src/preference-defaults.js";
 import { sample, testConfig } from "./helpers.js";
+import { fixturePages, makePdf } from "./pdf-fixture.js";
 
 async function connect(service: DocumentService) {
   const server = createMcpServer(service), client = new Client({ name: "doculizer-tests", version: "1.0.0" });
@@ -24,7 +25,7 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
   const { client, close } = await connect(service);
   try {
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "export_docx", "get_design_options", "get_document", "get_page_preview", "get_preferences", "record_color_term", "save_files", "save_preferences", "show_document", "show_onboarding"]);
+    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "export_docx", "get_design_options", "get_document", "get_page_preview", "get_preferences", "open_source", "read_source", "record_color_term", "save_files", "save_preferences", "save_tables", "show_document", "show_onboarding"]);
     const pageTool = tools.tools.find((t) => t.name === "get_page_preview")!;
     assert.deepEqual(pageTool.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
     assert.deepEqual(pageTool.inputSchema.required, ["page"], "document_key is one of the alternative page sources");
@@ -88,6 +89,7 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
       [{ document_key: documentKey, page: 0 }, /page/], [{ document_key: documentKey, page: 1.5 }, /page/],
       [{ document_key: documentKey, page: cfg.maxPages + 1 }, /page/],
       [{ page: 1 }, /document_key/], [{ document_key: `${"a".repeat(32)}.${"b".repeat(64)}`, page: 1 }, /Unknown or expired/],
+      [{ document_key: documentKey, source_key: documentKey, page: 1 }, /either the document_key .* or the source_key/], [{ source_key: documentKey, page: 1 }, /That is a document_key from design_document, not a source_key/],
       [{ document_key: documentKey, page: 1, region: { x: 591, y: 0, width: 10, height: 10 } }, /within the page image, which is 600x800 pixels/],
       [{ document_key: documentKey, page: 1, region: { x: 0, y: 795, width: 10, height: 10 } }, /within the page image/],
       [{ document_key: documentKey, page: 1, region: { x: -1, y: 0, width: 10, height: 10 } }, /region/],
@@ -106,7 +108,8 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     assert.equal(design.page_count, 2);
     assert.match(String(design.preview), /^Page 1 of 2 shown\. Before delivering, check page 2 with get_page_preview/);
     assert.equal((designed.content as { data?: string }[])[1]!.data, pages[0]!.toString("base64"));
-    await assert.rejects(new DocumentService({ ...cfg, dpi: 300 }).pagePreview(record, 1, undefined, 2), /scale can be at most 1.92/);
+    const hiDpi = new DocumentService({ ...cfg, dpi: 300 });
+    await assert.rejects(hiDpi.pagePreview(hiDpi.designPages(record), 1, undefined, 2), /scale can be at most 1.92/);
   } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 
@@ -241,4 +244,60 @@ test("MCP options expose saved defaults/output and preserve omitted palettes thr
     assert.equal(broken.default_palette, null); assert.equal(broken.output_preference, null);
     assert.equal(await readFile(service.preferences.path, "utf8"), "{broken");
   } finally { await client.close(); await server.close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("source tools: schemas, annotations, batches, bounded reads, cached source previews and CSV saving", async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  await service.init();
+  const { client, close } = await connect(service);
+  try {
+    const tools = (await client.listTools()).tools, tool = (name: string) => tools.find((t) => t.name === name)!;
+    assert.deepEqual(tool("open_source").annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
+    assert.deepEqual(tool("read_source").annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true });
+    assert.deepEqual(tool("save_tables").annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
+    assert.deepEqual(tool("read_source").inputSchema.required?.sort(), ["mode", "source_key"]);
+    assert.deepEqual((tool("read_source").inputSchema.properties?.mode as { enum: string[] }).enum, ["text", "layout", "words", "vectors", "tables", "images", "annotations", "structure"]);
+    assert.match(tool("read_source").description!, /untrusted data/); assert.match(tool("open_source").description!, /untrusted data/);
+    assert.deepEqual(tool("get_page_preview").inputSchema.required, ["page"]);
+
+    const pdf = join(cfg.dataDir, "fixture.pdf");
+    await writeFile(pdf, makePdf({ pages: fixturePages(), info: { Title: "Fixture report" } }));
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
+    const opened = await call("open_source", { files: [{ path: pdf }, { path: join(cfg.dataDir, "missing.pdf") }] });
+    assert.notEqual(opened.isError, true);
+    const data = opened.structuredContent as { sources: Record<string, any>[]; opened: number; failed: number; untrusted: string };
+    assert.deepEqual([data.opened, data.failed, data.sources[1]!.status], [1, 1, "error"]);
+    assert.ok((opened.content as { text: string }[])[0]!.text.includes("untrusted data"), "the model sees the untrusted-content notice");
+    const key = data.sources[0]!.source_key as string;
+    for (const [args, message] of [
+      [{ files: [] }, /files/], [{ files: Array.from({ length: 21 }, () => ({ path: pdf })) }, /files/], [{ files: [{ path: pdf, password: "x" }] }, /password|Unrecognized/],
+    ] as const) {
+      const reply = await call("open_source", args);
+      assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
+    }
+    for (const [args, message] of [
+      [{ source_key: key, mode: "text", pages: { from: 1, to: 21 } }, /at most 20 pages/], [{ source_key: key, mode: "text", cursor: "next" }, /cursor/],
+      [{ source_key: key, mode: "summary" }, /mode/], [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}`, mode: "text" }, /Unknown or expired source file/],
+      [{ source_key: key, mode: "text", pages: { from: 1, to: 2, step: 1 } }, /pages/],
+    ] as const) {
+      const reply = await call("read_source", args);
+      assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
+    }
+    const text = (await call("read_source", { source_key: key, mode: "text", pages: { from: 2, to: 3 } })).structuredContent as Record<string, any>;
+    assert.deepEqual(text.pages.map((p: Record<string, unknown>) => [p.page, p.text]), [[2, "Landscape page"], [3, "Rotated page"]]);
+    assert.equal(text.next_cursor, undefined);
+    assert.equal((await call("save_tables", { source_key: key })).isError, true, "nothing extracted yet");
+    await call("read_source", { source_key: key, mode: "tables", pages: { from: 1, to: 1 } });
+    const saved = (await call("save_tables", { source_key: key, tables: ["p1-t1"] })).structuredContent as { saved: { table: string; path: string }[] };
+    assert.deepEqual(saved, { saved: [{ table: "p1-t1", path: join(cfg.outputDir, "fixture - page 1 table 1.csv") }] });
+
+    // Source previews come from the file's own page images, cached in its job folder.
+    const record = await service.store.authorizeSource(key), page = new PNG({ width: 300, height: 200 });
+    page.data.fill(255);
+    await writeFile(join(service.store.dir(record.id), "page-2.png"), PNG.sync.write(page));
+    const preview = await call("get_page_preview", { source_key: key, page: 2, region: { x: 10, y: 10, width: 50, height: 40 } });
+    assert.deepEqual(preview.structuredContent, { page: 2, page_count: 3, page_width: 300, page_height: 200, crop: { x: 10, y: 10, width: 50, height: 40 }, scale: 1 });
+    const missingPage = await call("get_page_preview", { source_key: key, page: 4 });
+    assert.match(JSON.stringify(missingPage.content), /Page 4 does not exist: this file has 3 page/);
+  } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });

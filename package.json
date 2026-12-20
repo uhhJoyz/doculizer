@@ -1,11 +1,11 @@
 {
   "name": "doculizer",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Self-contained ChatGPT Desktop plugin: Typst-first document design and WordCraft DOCX export",
   "engines": {
-    "node": ">=22.9.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "check": "tsc --noEmit",
@@ -17,6 +17,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
+    "fflate": "0.8.3",
+    "pdfjs-dist": "6.5.438",
     "pngjs": "7.0.0",
     "zod": "4.6.7"
   },
@@ -24,7 +26,6 @@
     "@types/node": "^22.0.0",
     "@types/pngjs": "^6.0.5",
     "esbuild": "0.28.2",
-    "fflate": "^0.8.2",
     "tsx": "4.23.15",
     "typescript": "~5.9.3"
   }

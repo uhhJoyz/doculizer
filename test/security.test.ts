@@ -18,17 +18,18 @@ test("local config uses stable per-user folders, bundled tools and fonts when pr
   assert.equal(plain.outputDir, join(homedir(), "Documents", "Doculizer"));
   assert.equal(plain.ttlMs, 168 * 3600000);
   assert.equal(plain.imageDir, join(plain.dataDir, "images")); assert.equal(plain.vectorcraft, "vectorcraft-cli");
+  assert.equal(plain.pdfjsData, join(root, "node_modules", "pdfjs-dist"), "from source, pdf.js data comes from its npm package");
   assert.equal(config({ XDG_DATA_HOME: "/xdg" }, root, "linux").dataDir, resolve("/xdg/doculizer"));
   assert.equal(config({ LOCALAPPDATA: "/local-app-data" }, root, "win32").dataDir, resolve("/local-app-data/Doculizer"));
   assert.equal(config({}, root, "darwin").dataDir, join(homedir(), "Library", "Application Support", "Doculizer"));
   const custom = config({ DATA_DIR: "./data-here", DOCULIZER_OUTPUT_DIR: "./saved-here" }, root, "linux");
   assert.equal(custom.dataDir, resolve("data-here")); assert.equal(custom.outputDir, resolve("saved-here"));
 
-  await mkdir(join(root, "tools")); await mkdir(join(root, "fonts")); await mkdir(join(root, "typst-packages"));
+  await mkdir(join(root, "tools")); await mkdir(join(root, "fonts")); await mkdir(join(root, "typst-packages")); await mkdir(join(root, "pdfjs"));
   for (const tool of ["typst.exe", "wordcraft-cli.exe", "vectorcraft-cli.exe"]) await writeFile(join(root, "tools", tool), "");
   const bundled = config({}, root, "win32");
   assert.equal(bundled.typst, join(root, "tools", "typst.exe")); assert.equal(bundled.wordcraft, join(root, "tools", "wordcraft-cli.exe"));
-  assert.deepEqual(bundled.fontPaths, [join(root, "fonts")]); assert.equal(bundled.typstPackages, join(root, "typst-packages"));
+  assert.deepEqual(bundled.fontPaths, [join(root, "fonts")]); assert.equal(bundled.typstPackages, join(root, "typst-packages")); assert.equal(bundled.pdfjsData, join(root, "pdfjs"));
   assert.equal(config({ DOCULIZER_TYPST_PACKAGES: "./vetted" }, root, "linux").typstPackages, resolve("vetted"));
   assert.equal(bundled.vectorcraft, join(root, "tools", "vectorcraft-cli.exe"));
   assert.equal(config({}, root, "linux").typst, "typst", "a Windows binary is not used on another platform");

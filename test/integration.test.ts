@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { unzipSync, strFromU8 } from "fflate";
-import { DocumentService, comparePng } from "../src/service.js";
+import { DocumentService, comparePng, pngSize } from "../src/service.js";
 import { run } from "../src/process.js";
 import { PNG } from "pngjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -210,4 +210,69 @@ test("wrapped images: PDF text flows beside the image then full width below it; 
     assert.match(xml, /<w:tblpPr [^>]*w:tblpXSpec="right"[^>]*\/>(?:(?!<\/w:tbl>).)*descr="Teal panel again"(?:(?!<\/w:tbl>).)*Caption stays with its picture/s, "captioned picture floats right in a table with its caption");
     assert.ok(xml.indexOf("Caption stays with its picture") < xml.lastIndexOf("Reading rooms"), "the wrapped paragraph follows its image");
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("source files: a Typst PDF and a WordCraft DOCX open, read in every mode, and preview through Typst at the positions read", { skip: !enabled, timeout: 180000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
+  await service.init();
+  try {
+    const red = new PNG({ width: 40, height: 20 });
+    for (let i = 0; i < red.data.length; i += 4) red.data.set([200, 30, 30, 255], i);
+    await writeFile(join(dir, "red.png"), PNG.sync.write(red));
+    await writeFile(join(dir, "fixture.typ"), [
+      '#set document(title: "Fixture report", author: "Ada Example", keywords: ("alpha", "beta"))',
+      '#set page(paper: "a4", margin: 72pt)', "#set text(size: 12pt)",
+      "= Quarterly fixture", "Plain paragraph text for reading order.",
+      '#table(columns: (120pt, 80pt), stroke: 0.8pt + rgb("#333333"), [Item], [Cost], [Paper], [4], [Ink], [9])',
+      '#image("red.png", width: 100pt)',
+      '#page(flipped: true)[Landscape page #link("https://example.com")[Example link]]',
+    ].join("\n\n"));
+    await run(cfg.typst, ["compile", ...cfg.fontPaths.flatMap((p) => ["--font-path", p]), "fixture.typ", "fixture.pdf"], dir);
+    await writeFile(join(dir, "notes.md"), "# Quarterly report\n\nSome **bold** text.\n\n| Item | Cost |\n| --- | --- |\n| Paper | 4 |\n| Ink | 9 |\n");
+    await run(cfg.wordcraft, ["convert", "notes.md", "notes.docx"], dir);
+
+    const { sources } = await service.sources.open([{ path: join(dir, "fixture.pdf") }, { path: join(dir, "notes.docx") }]);
+    const [pdf, docx] = sources as Record<string, any>[];
+    assert.equal(pdf!.status, "ok", pdf!.error); assert.equal(docx!.status, "ok", docx!.error);
+    assert.deepEqual([pdf!.metadata.title, pdf!.metadata.author, pdf!.metadata.keywords, pdf!.metadata.creator], ["Fixture report", "Ada Example", "alpha, beta", "Typst 0.15.1"]);
+    assert.deepEqual(pdf!.pages.map((p: Record<string, number>) => [p.width_pt, p.height_pt, p.image_count]), [[595.28, 841.89, 1], [841.89, 595.28, 0]]);
+    const read = (key: string, mode: Parameters<typeof service.sources.read>[1]) => service.sources.read(key, mode) as Promise<Record<string, any>>;
+    assert.match((await read(pdf!.source_key, "text")).pages[0].text, /^Quarterly fixture\nPlain paragraph text for reading order\./);
+    const words = (await read(pdf!.source_key, "words")).pages[0].words as Record<string, any>[];
+    assert.deepEqual([words[0]!.text, words[0]!.x, words[0]!.bold], ["Quarterly", 72, true]);
+    const vectors = (await read(pdf!.source_key, "vectors")).pages[0].vectors as Record<string, any>[];
+    assert.ok(vectors.length >= 7 && vectors.every((v) => v.stroke === "#333333" && v.stroke_width === 0.8), "the table's rules");
+    const [table] = (await read(pdf!.source_key, "tables")).pages[0].tables as Record<string, any>[];
+    assert.deepEqual([table!.method, table!.rows, table!.column_bounds], ["ruled", [["Item", "Cost"], ["Paper", "4"], ["Ink", "9"]], [72, 192, 272]]);
+    const [image] = (await read(pdf!.source_key, "images")).pages[0].images as Record<string, any>[];
+    assert.deepEqual([image!.x, image!.width, image!.height, image!.pixel_width, image!.pixel_height], [72, 100, 50, 40, 20]);
+    assert.deepEqual([...PNG.sync.read(await readFile(image!.path)).data.subarray(0, 4)], [200, 30, 30, 255]);
+    assert.deepEqual((await read(pdf!.source_key, "annotations")).pages[1].annotations.map((a: Record<string, unknown>) => [a.type, a.url]), [["Link", "https://example.com/"]]);
+
+    // The preview is the file's page rendered by Typst; read positions land on its ink.
+    const record = await service.store.authorizeSource(pdf!.source_key), pages = service.sources.pageSource(record);
+    const first = await service.pagePreview(pages, 1), px = cfg.dpi / 72;
+    assert.ok(Math.abs(first.page_width - 595.28 * px) <= 1 && Math.abs(first.page_height - 841.89 * px) <= 1, "A4 at the preview resolution");
+    assert.ok((await stat(join(service.store.dir(record.id), "page-1.png"))).isFile(), "rendered pages are cached");
+    const landscape = await service.pagePreview(pages, 2);
+    assert.ok(landscape.page_width > landscape.page_height);
+    const ink = (png: PNG, r: { x: number; y: number; width: number; height: number }) => { let n = 0; for (let y = r.y; y < r.y + r.height; y++) for (let x = r.x; x < r.x + r.width; x++) { const i = (y * png.width + x) * 4; if (png.data[i]! + png.data[i + 1]! + png.data[i + 2]! < 300) n++; } return n; };
+    const page = PNG.sync.read(first.png), box = (w: Record<string, number>) => ({ x: Math.round(w.x! * px), y: Math.round(w.y! * px), width: Math.round(w.width! * px), height: Math.round(w.height! * px) });
+    const title = box(words[0]!);
+    assert.ok(ink(page, title) > title.width * title.height * 0.1, "the title's box holds its lettering");
+    assert.equal(ink(page, { ...title, x: title.x - 30, width: 25 }), 0, "nothing left of the title's box");
+    const zoom = await service.pagePreview(pages, 1, { x: title.x, y: title.y, width: title.width, height: title.height }, 2);
+    assert.deepEqual([pngSize(zoom.png).width, pngSize(zoom.png).height], [title.width * 2, title.height * 2]);
+    assert.ok(ink(PNG.sync.read(zoom.png), { x: 0, y: 0, width: title.width * 2, height: title.height * 2 }) > title.width * title.height * 0.4, "the zoomed title is sharp lettering");
+
+    // The DOCX reads through WordCraft's reference PDF and its own structure.
+    assert.equal(docx!.kind, "docx"); assert.match(docx!.reference_pdf, /WordCraft/);
+    const structure = await read(docx!.source_key, "structure");
+    assert.ok(structure.blocks.some((b: Record<string, unknown>) => b.text === "Quarterly report" && b.style === "Heading1"));
+    assert.ok(structure.blocks.some((b: Record<string, unknown>) => b.type === "table"));
+    assert.match((await read(docx!.source_key, "text")).pages[0].text, /Quarterly report\nSome bold text\./);
+    assert.deepEqual((await read(docx!.source_key, "tables")).pages[0].tables[0].rows, [["Item", "Cost"], ["Paper", "4"], ["Ink", "9"]]);
+    const docxPage = await service.pagePreview(service.sources.pageSource(await service.store.authorizeSource(docx!.source_key)), 1);
+    assert.ok(docxPage.page_width > 1000, "the reference PDF renders");
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

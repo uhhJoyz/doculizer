@@ -11,15 +11,22 @@ import { Store, type SavedDocument, type ExportInfo } from "./store.js";
 import type { Config } from "./config.js";
 import { ColorTermsStore, PreferencesStore } from "./preferences.js";
 import { defaultPalette } from "./preference-defaults.js";
+import { fileStem, numbered, writeNew } from "./files.js";
+import { SourceService, type PageSource } from "./sources.js";
+export { fileStem } from "./files.js";
 
 export class DocumentService {
   readonly store: Store;
   readonly preferences: PreferencesStore;
   readonly colorTerms: ColorTermsStore;
+  readonly sources: SourceService;
   private readonly gate: Gate;
   private readonly locks = new Map<string, Promise<ExportInfo>>();
   private fonts?: Set<string>;
-  constructor(readonly cfg: Config) { this.store = new Store(cfg); this.preferences = new PreferencesStore(cfg); this.colorTerms = new ColorTermsStore(cfg); this.gate = new Gate(cfg.concurrency); }
+  constructor(readonly cfg: Config) {
+    this.store = new Store(cfg); this.preferences = new PreferencesStore(cfg); this.colorTerms = new ColorTermsStore(cfg); this.gate = new Gate(cfg.concurrency);
+    this.sources = new SourceService(cfg, this.store, this.gate, (args, cwd) => this.typst(args, cwd), (args, cwd) => this.wc(args, cwd));
+  }
   async init() { await this.store.init(); }
   async availableFonts(): Promise<string[]> {
     if (!this.fonts) this.fonts = new Set((await this.typst(["fonts"], this.cfg.dataDir)).trim().split(/\r?\n/));
@@ -141,29 +148,38 @@ export class DocumentService {
     if (!Number.isInteger(page) || page < 1 || page > record.pages) throw new ToolError(`Page ${page} does not exist: this design has ${record.pages} page(s).`);
     return readFile(join(this.store.dir(record.id), `page-${page}.png`));
   }
-  // One page for checking, optionally zoomed into a region given in pixels of the
-  // full page image. A scale above 1 renders the page again at that multiple of
-  // the preview resolution, so zoomed detail is real rather than enlarged pixels.
-  // The crop and scale come back so positions convert to page pixels:
-  // page = crop + image / scale.
-  async pagePreview(record: SavedDocument, page: number, region?: Region, scale = 1) {
-    const full = await this.pageImage(record, page), size = pngSize(full);
+  // A design's pages for pagePreview.
+  designPages(record: SavedDocument): PageSource {
+    const dir = this.store.dir(record.id);
+    return {
+      label: "design", dir, pages: record.pages, full: (page) => this.pageImage(record, page),
+      compile: async (page, ppi, out) => { await this.typst(["compile", "--root", dir, "--pages", String(page), "--format", "png", "--ppi", String(ppi), "document.typ", out], dir); },
+    };
+  }
+  // One page of a design or an opened file for checking, optionally zoomed into
+  // a region given in pixels of the full page image. A scale above 1 renders the
+  // page again at that multiple of the preview resolution, so zoomed detail is
+  // real rather than enlarged pixels. The crop and scale come back so positions
+  // convert to page pixels: page = crop + image / scale.
+  async pagePreview(source: PageSource, page: number, region?: Region, scale = 1) {
+    if (!Number.isInteger(page) || page < 1 || page > source.pages) throw new ToolError(`Page ${page} does not exist: this ${source.label} has ${source.pages} page(s).`);
+    const full = await source.full(page), size = pngSize(full);
     const crop = region ?? { x: 0, y: 0, width: size.width, height: size.height };
     if (crop.x + crop.width > size.width || crop.y + crop.height > size.height) throw new ToolError(`The region must lie within the page image, which is ${size.width}x${size.height} pixels.`);
     if (scale * this.cfg.dpi > MAX_ZOOM_PPI) throw new ToolError(`scale can be at most ${Math.floor(MAX_ZOOM_PPI / this.cfg.dpi * 100) / 100} at this preview resolution.`);
-    const result = { page, page_count: record.pages, page_width: size.width, page_height: size.height, crop, scale };
+    const result = { page, page_count: source.pages, page_width: size.width, page_height: size.height, crop, scale };
     if (!region && scale === 1) return { ...result, png: full };
     const out = { width: Math.round(crop.width * scale), height: Math.round(crop.height * scale) };
     if (Math.max(out.width, out.height) > MAX_ZOOM_SIDE) throw new ToolError(`A zoomed preview may be at most ${MAX_ZOOM_SIDE} pixels per side; this one would be ${out.width}x${out.height}. Choose a smaller region or scale.`);
     if (scale === 1) return { ...result, png: cropPng(full, crop) };
     return this.gate.use(async () => {
-      const dir = this.store.dir(record.id), file = `zoom-${randomUUID()}.png`;
+      const file = `zoom-${randomUUID()}.png`;
       try {
-        await this.typst(["compile", "--root", dir, "--pages", String(page), "--format", "png", "--ppi", String(this.cfg.dpi * scale), "document.typ", file], dir);
-        const zoomed = await readFile(join(dir, file)), bounds = pngSize(zoomed);
+        await source.compile(page, this.cfg.dpi * scale, file);
+        const zoomed = await readFile(join(source.dir, file)), bounds = pngSize(zoomed);
         const x = Math.min(Math.round(crop.x * scale), bounds.width - 1), y = Math.min(Math.round(crop.y * scale), bounds.height - 1);
         return { ...result, png: cropPng(zoomed, { x, y, width: Math.min(out.width, bounds.width - x), height: Math.min(out.height, bounds.height - y) }) };
-      } finally { await rm(join(dir, file), { force: true }); }
+      } finally { await rm(join(source.dir, file), { force: true }); }
     });
   }
   // Page images as data URLs for the preview card; returned outside the model's view.
@@ -182,14 +198,8 @@ export class DocumentService {
     const stem = fileStem(record.spec.title), saved: { file: SaveFile; path: string }[] = [];
     for (const file of new Set(files)) {
       const { source, suffix, extension } = SAVE_FILES[file];
-      for (let n = 1; ; n++) {
-        const path = join(directory, `${stem}${suffix}${n > 1 ? ` (${n})` : ""}${extension}`);
-        try { await copyFile(join(this.store.dir(record.id), source), path, constants.COPYFILE_EXCL); saved.push({ file, path }); break; }
-        catch (e) {
-          const code = (e as NodeJS.ErrnoException).code;
-          if (code !== "EEXIST" || n >= 999) throw new ToolError(`Could not save ${file} to ${directory}: ${code ?? "unknown error"}. Already saved: ${saved.map((s) => s.path).join(", ") || "none"}.`);
-        }
-      }
+      try { saved.push({ file, path: await writeNew(directory, numbered(`${stem}${suffix}`, extension), (path) => copyFile(join(this.store.dir(record.id), source), path, constants.COPYFILE_EXCL)) }); }
+      catch (e) { throw new ToolError(`Could not save ${file} to ${directory}: ${(e as NodeJS.ErrnoException).code ?? "unknown error"}. Already saved: ${saved.map((s) => s.path).join(", ") || "none"}.`); }
     }
     return saved;
   }
@@ -248,12 +258,6 @@ const SAVE_FILES: Record<SaveFile, { source: string; suffix: string; extension: 
   typst: { source: "document.typ", suffix: "", extension: ".typ" },
   spec: { source: "document.json", suffix: " (spec)", extension: ".json" },
 };
-// A portable file name from the title: no separators, reserved characters,
-// trailing dots or Windows device names, and never empty.
-export function fileStem(title: string): string {
-  const cleaned = Array.from(title.normalize("NFC").replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").replace(/^[. ]+|[. ]+$/g, "")).slice(0, 80).join("").trim();
-  return !cleaned || /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(cleaned) ? "Document" : cleaned;
-}
 // Normalized mean absolute RGB error, composited on white. Dimensions must match.
 export function comparePng(a: Buffer, b: Buffer): { mean: number; foreground: number } | null {
   const x = PNG.sync.read(a), y = PNG.sync.read(b);

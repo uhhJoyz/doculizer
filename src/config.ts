@@ -9,7 +9,7 @@ export const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), ".."
 
 export interface Config {
   dataDir: string; imageDir: string; outputDir: string; typst: string; wordcraft: string; vectorcraft: string; fontPaths: string[];
-  typstPackages: string | null;
+  typstPackages: string | null; pdfjsData: string;
   ttlMs: number; maxDocuments: number; maxPages: number; dpi: number;
   concurrency: number; timeoutMs: number;
 }
@@ -42,6 +42,8 @@ export function config(env: NodeJS.ProcessEnv = process.env, root = packageRoot,
     fontPaths: existsSync(fonts) ? [fonts] : [],
     // Vetted Typst packages bundled with the plugin; Typst never downloads any.
     typstPackages: env.DOCULIZER_TYPST_PACKAGES ? resolve(env.DOCULIZER_TYPST_PACKAGES) : existsSync(packages) ? packages : null,
+    // pdf.js font, CMap, ICC and wasm data: copied into the package, else the npm package's own.
+    pdfjsData: existsSync(join(root, "pdfjs")) ? join(root, "pdfjs") : join(root, "node_modules", "pdfjs-dist"),
     ttlMs: integer("DOCUMENT_TTL_HOURS", 168, 1, 720) * 3600000,
     maxDocuments: integer("MAX_DOCUMENTS", 100, 1, 10000), maxPages: integer("MAX_PAGES", 20, 1, 50),
     dpi: integer("RENDER_DPI", 144, 72, 300), concurrency: integer("MAX_CONCURRENT_JOBS", 2, 1, 8),

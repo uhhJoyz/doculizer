@@ -1,8 +1,8 @@
 // End-to-end check of a built plugin folder: launch both of its servers exactly
 // as its .mcp.json tells ChatGPT Desktop to, draw artwork with VectorCraft, then design, export,
 // preview (and zoom into) and save a real document that contains it, once with text wrapped
-// around it. Uses temporary data and
-// output folders; the user's own files are untouched.
+// around it, then open the saved PDF and Word files as source files and read them back.
+// Uses temporary data and output folders; the user's own files are untouched.
 //
 //   <plugin>/runtime/node build/smoke.mjs <plugin>
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
@@ -40,8 +40,9 @@ try {
   await Promise.all([doculizer.ready, vectorcraft.ready]);
   const docs = doculizer.client, art = vectorcraft.client;
   const tools = (await docs.listTools()).tools.map((t) => t.name).sort(), artTools = (await art.listTools()).tools.map((t) => t.name);
-  check(tools.length === 11 && tools.includes("save_files") && tools.includes("get_page_preview"), `unexpected tools: ${tools}`);
-  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
+  check(tools.length === 14 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
+  for (const dir of ["standard_fonts", "cmaps", "wasm", "iccs"]) check((await stat(join(plugin, "pdfjs", dir))).isDirectory(), `pdf.js data ${dir} missing`);
+  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
   check(["draw_shape", "export", "render_preview"].every((t) => artTools.includes(t)), `VectorCraft tools missing: ${artTools}`);
   step(`connected; ${tools.length} Doculizer tools, ${artTools.length} VectorCraft tools`);
   check((await call(docs, "get_preferences")).structuredContent.status === "not_configured", "fresh data dir should be unconfigured");
@@ -95,6 +96,27 @@ try {
   const again = (await call(docs, "save_files", { document_key: key, files: ["pdf"] })).structuredContent.saved[0].path as string;
   check(again !== saved[0]!.path && again.includes("(2)"), `second save should not overwrite: ${again}`);
   step(`saved: ${saved.map((s) => s.path).join(", ")}`);
+  // The saved files, opened as sources: the PDF read by the bundled pdf.js, the
+  // Word file through WordCraft's reference PDF; previews rendered by Typst.
+  const pdfPath = saved.find((s) => s.file === "pdf")!.path, wordPath = saved.find((s) => s.file === "docx_editable")!.path;
+  const opened = (await call(docs, "open_source", { files: [{ path: pdfPath }, { path: wordPath }, { path: join(temp, "missing.pdf") }] })).structuredContent;
+  check(opened.opened === 2 && opened.failed === 1, `open_source: ${JSON.stringify(opened)}`);
+  const [pdfSource, wordSource] = opened.sources as Record<string, any>[];
+  check(pdfSource!.kind === "pdf" && pdfSource!.page_count === pages && pdfSource!.metadata.title === proposal.title, `PDF source: ${JSON.stringify(pdfSource)}`);
+  check(wordSource!.kind === "docx" && wordSource!.page_count >= 1, `Word source: ${JSON.stringify(wordSource)}`);
+  const read = async (source_key: string, mode: string) => (await call(docs, "read_source", { source_key, mode })).structuredContent;
+  check((await read(pdfSource!.source_key, "text")).pages[0].text.includes(proposal.title), "read_source text should contain the title");
+  const [table] = (await read(pdfSource!.source_key, "tables")).pages[0].tables;
+  check(table?.method === "ruled" && table.rows[1][0] === "Furniture & shelving", `read_source tables: ${JSON.stringify(table)}`);
+  check((await read(wordSource!.source_key, "text")).pages.some((p: { text: string }) => p.text.includes("Furniture & shelving")), "the Word file's text should read back");
+  check((await read(wordSource!.source_key, "structure")).blocks.length > 5, "the Word file's structure should read back");
+  const words = (await read(pdfSource!.source_key, "words")).pages[0].words;
+  check(words.length > 50 && words.every((w: { x: number; size: number }) => w.x >= 0 && w.size > 0), "read_source words should be placed");
+  const sourcePage = await call(docs, "get_page_preview", { source_key: pdfSource!.source_key, page: 1, region: { x: 0, y: 0, width: 400, height: 200 }, scale: 2 });
+  check(sourcePage.structuredContent.page_count === pages && sourcePage.content.some((c) => c.type === "image"), "source page preview missing");
+  const csv = (await call(docs, "save_tables", { source_key: pdfSource!.source_key })).structuredContent.saved as { path: string }[];
+  check(csv.length === 1 && (await readFile(csv[0]!.path, "utf8")).startsWith("Workstream,Allocation,Timing\r\n"), `save_tables: ${JSON.stringify(csv)}`);
+  step(`opened the saved PDF and Word files as sources; read text, words, tables and structure; previewed a source page; saved a table as CSV`);
   const shown = await call(docs, "show_document", { document_key: key });
   const previews = (shown._meta as Record<string, string[]>)["doculizer/previews"]!;
   check(previews.length === pages && previews.every((p) => p.startsWith("data:image/png;base64,")), "preview card needs every page inline");
