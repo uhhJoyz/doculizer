@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-const text = z.string().max(12000).refine(
+export const text = z.string().max(12000).refine(
   (s) => !/[\u0000-\u0008\u000b-\u001f\ufffc]/u.test(s),
   "Text contains unsupported control characters",
 );

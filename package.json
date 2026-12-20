@@ -1,6 +1,6 @@
 {
   "name": "doculizer",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "Self-contained ChatGPT Desktop plugin: Typst-first document design and WordCraft DOCX export",

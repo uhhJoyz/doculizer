@@ -26,7 +26,7 @@ Call `read_source` with the `source_key`, a `mode` and `pages: { "from": n, "to"
 | --- | --- | --- |
 | `text` | Plain text per page in the PDF's reading order | Summaries, quotes, answering questions |
 | `layout` | Text placed on a character grid, columns aligned and gaps kept (like `pdftotext -layout`) | Forms, statements, multi-column pages and anything where position carries meaning |
-| `words` | Each word's box, `baseline`, `font`, `size`, `bold`/`italic`, `color`, and the fonts' `ascent`/`descent` | Exact positions and styling, rebuilding a page |
+| `words` | Each word's box, `baseline`, `font`, `size`, `bold`/`italic`, `color`, a turned word's `angle` and `origin` (where its baseline starts), and the fonts' `ascent`/`descent` | Exact positions and styling, rebuilding a page |
 | `vectors` | Lines, rectangles and paths (`d`, SVG path data) with stroke and fill colors, `stroke_width` and `dash` | Rules, boxes, table borders and simple drawings |
 | `tables` | Detected tables: `rows` of cell text, `column_bounds`, `row_bounds`, merged-cell `spans`, `method` | Reusing tables, CSV export |
 | `images` | Embedded images saved as PNG files in `image_folder`: absolute `path`, box, `pixel_width`/`pixel_height` | Reusing pictures and logos |
@@ -59,3 +59,5 @@ Report metadata as the file states it, labelled as the file's own claims (an `au
 ## From source to design
 
 When the user wants a new document from a source (a cleaner version, a summary, a redesign), read what you need, then write the content into `design_document` blocks as usual: headings and paragraphs from `text` or `structure`, tables from `tables`, images from `images`. Keep the source's facts and wording unless asked to change them, and say what you left out.
+
+When the user wants the file itself reproduced so it looks the same, or its PDF pages merged, split, extracted, reordered, rotated, cropped or watermarked, recreate it in Typst instead and verify every page against the original: follow [recreate-in-typst.md](recreate-in-typst.md).

@@ -5,6 +5,7 @@ type Props = Record<string, unknown>;
 export interface NativePara {
   kind: "para"; text: string; runs: { len: number; props?: Props }[];
   props: Props; mark?: Props; objects?: Props[];
+  section?: Props; // ends a section: the page setup of the pages before it
 }
 export interface NativeTable { kind: "table"; grid: number[]; props: Props; rows: { props: Props; cells: { props: Props; blocks: NativeBlock[] }[] }[] }
 export type NativeBlock = NativePara | NativeTable;
@@ -140,17 +141,26 @@ export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): N
 
 // An honest facsimile, not an editable conversion: one full-page image anchored
 // to each physical page. No inline image line-height overflow or blank end page.
-export async function visualDocument(d: DocumentSpec, pageFiles: string[]): Promise<NativeDocument> {
-  const doc = base(d), { w, h } = dimensions(d);
+// Each page keeps its own size (a Typst design may mix them): a page whose size
+// differs from the next one's ends its section, and the next section starts on a
+// new page. A Typst design has no spec, so it gets plain page settings.
+export async function visualDocument(d: DocumentSpec | { title: string }, pages: { file: string; w: number; h: number }[]): Promise<NativeDocument> {
+  const doc: NativeDocument = "blocks" in d ? base(d) : {
+    body: [], core: { title: d.title, creator: "", description: "" }, settings: {},
+    lastSection: { marginTop: 0, marginBottom: 0, marginLeft: 0, marginRight: 0, header: 0, footer: 0 },
+  };
+  const section = (w: number, h: number) => ({ ...doc.lastSection, pageW: w, pageH: h, landscape: w > h });
   doc.media = {};
   doc.core.description = "Visual facsimile: Typst-rendered page images, not editable text. Original PDF and source are supplied separately.";
-  for (const [index, file] of pageFiles.entries()) {
-    const name = `page-${index + 1}.png`;
+  for (const [index, { file, w, h }] of pages.entries()) {
+    const name = `page-${index + 1}.png`, previous = pages[index - 1], next = pages[index + 1];
     doc.media[name] = (await readFile(file)).toString("base64");
     doc.body.push({ kind: "para", text: "\ufffc", runs: [{ len: 3 }],
-      props: { pageBreakBefore: index > 0, spaceBefore: 0, spaceAfter: 0, lineSpacing: { rule: "exactly", value: 1 } },
+      props: { pageBreakBefore: !!previous && previous.w === w && previous.h === h, spaceBefore: 0, spaceAfter: 0, lineSpacing: { rule: "exactly", value: 1 } },
       objects: [{ type: "image", media: name, w, h, alt: `${d.title} — page ${index + 1}. Visual copy; see the original PDF for selectable text.`, float: { wrap: "behindText", hRel: "page", vRel: "page", x: 0, y: 0 } }],
+      ...next && (next.w !== w || next.h !== h) ? { section: { ...section(w, h), start: "nextPage" } } : {},
     });
   }
+  doc.lastSection = section(pages.at(-1)!.w, pages.at(-1)!.h);
   return doc;
 }

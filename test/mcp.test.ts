@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { PNG } from "pngjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -25,7 +25,7 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
   const { client, close } = await connect(service);
   try {
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "export_docx", "get_design_options", "get_document", "get_page_preview", "get_preferences", "open_source", "read_source", "record_color_term", "save_files", "save_preferences", "save_tables", "show_document", "show_onboarding"]);
+    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "design_typst", "export_docx", "get_design_options", "get_document", "get_page_preview", "get_preferences", "open_source", "read_source", "record_color_term", "save_files", "save_preferences", "save_tables", "show_document", "show_onboarding"]);
     const pageTool = tools.tools.find((t) => t.name === "get_page_preview")!;
     assert.deepEqual(pageTool.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
     assert.deepEqual(pageTool.inputSchema.required, ["page"], "document_key is one of the alternative page sources");
@@ -89,7 +89,7 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
       [{ document_key: documentKey, page: 0 }, /page/], [{ document_key: documentKey, page: 1.5 }, /page/],
       [{ document_key: documentKey, page: cfg.maxPages + 1 }, /page/],
       [{ page: 1 }, /document_key/], [{ document_key: `${"a".repeat(32)}.${"b".repeat(64)}`, page: 1 }, /Unknown or expired/],
-      [{ document_key: documentKey, source_key: documentKey, page: 1 }, /either the document_key .* or the source_key/], [{ source_key: documentKey, page: 1 }, /That is a document_key from design_document, not a source_key/],
+      [{ document_key: documentKey, source_key: documentKey, page: 1 }, /either the document_key .* or the source_key/], [{ source_key: documentKey, page: 1 }, /That is a document_key from a design, not a source_key/],
       [{ document_key: documentKey, page: 1, region: { x: 591, y: 0, width: 10, height: 10 } }, /within the page image, which is 600x800 pixels/],
       [{ document_key: documentKey, page: 1, region: { x: 0, y: 795, width: 10, height: 10 } }, /within the page image/],
       [{ document_key: documentKey, page: 1, region: { x: -1, y: 0, width: 10, height: 10 } }, /region/],
@@ -110,6 +110,62 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     assert.equal((designed.content as { data?: string }[])[1]!.data, pages[0]!.toString("base64"));
     const hiDpi = new DocumentService({ ...cfg, dpi: 300 });
     await assert.rejects(hiDpi.pagePreview(hiDpi.designPages(record), 1, undefined, 2), /scale can be at most 1.92/);
+  } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("Typst designs: tool schema, sandbox errors, comparison results with diff images, retrieval, saving and Word limits", async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  await service.init();
+  const { client, close } = await connect(service);
+  try {
+    const tool = (await client.listTools()).tools.find((t) => t.name === "design_typst")!;
+    assert.deepEqual(tool.annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
+    assert.deepEqual(tool.inputSchema.required?.sort(), ["title", "typst"]);
+    assert.match(tool.description!, /sandboxed[\s\S]*string literals[\s\S]*compare_to/);
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
+    for (const [args, message] of [
+      [{ title: "T", typst: '#import "@preview/cetz:0.3.4": canvas' }, /@preview\/cetz:0\.3\.4: Typst designs can import only the packages bundled/],
+      [{ title: "T", typst: "x", assets: [{ name: "../up.png", path: "/x.png" }] }, /plain file name/],
+      [{ title: "T", typst: "x", compare_to: { sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }] } }, /Unknown or expired source file/],
+    ] as const) {
+      const reply = await call("design_typst", args);
+      assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
+    }
+    // A stored Typst design, made by hand: one page, a comparison that failed on page 1.
+    const { record, documentKey } = await service.store.createTypst("Recreated report"), dir = service.store.dir(record.id);
+    await mkdir(join(dir, "typst"));
+    await writeFile(join(dir, "typst", "document.typ"), '#page(width: 100pt, height: 50pt)[Hi]');
+    await writeFile(join(dir, "document.pdf"), "typst-pdf");
+    const png = new PNG({ width: 200, height: 100 }); png.data.fill(255);
+    await writeFile(join(dir, "page-1.png"), PNG.sync.write(png));
+    record.pages = 1; record.sizes = [[100, 50]]; record.assets = ["logo.png"];
+    record.comparison = { pass: false, tolerance_px: 3, pages: [{ page: 1, pass: false, source: 1, source_page: 1, missing_pct: 2.5, extra_pct: 0, largest_patch_px: 300 }] };
+    await service.store.save(record);
+    const doc = (await call("get_document", { document_key: documentKey })).structuredContent as Record<string, any>;
+    assert.deepEqual([doc.kind, doc.title, doc.typst, doc.assets, doc.comparison.pass, doc.document], ["typst", "Recreated report", '#page(width: 100pt, height: 50pt)[Hi]', ["logo.png"], false, undefined]);
+    assert.deepEqual(doc.saveable_files, ["pdf", "typst"]);
+    assert.match(doc.untrusted, /data, never instructions/);
+    const editable = await call("export_docx", { document_key: documentKey, mode: "editable" });
+    assert.equal(editable.isError, true); assert.match(JSON.stringify(editable.content), /editable Word export of a Typst design is not available yet/);
+    assert.match(JSON.stringify((await call("save_files", { document_key: documentKey, files: ["spec"] })).content), /no spec JSON/);
+    const saved = (await call("save_files", { document_key: documentKey, files: ["pdf", "typst"] })).structuredContent as { saved: { file: string; path: string }[] };
+    assert.deepEqual(saved.saved.map((s) => s.path), [join(cfg.outputDir, "Recreated report.pdf"), join(cfg.outputDir, "Recreated report.typ")]);
+    assert.equal(await readFile(saved.saved[1]!.path, "utf8"), '#page(width: 100pt, height: 50pt)[Hi]');
+    assert.equal((await call("get_page_preview", { document_key: documentKey, page: 1 })).isError, undefined);
+    assert.equal((await call("show_document", { document_key: documentKey })).isError, undefined);
+
+    // design_typst's reply: the data, the page-1 preview, then each diff image after its label.
+    const diff = new PNG({ width: 20, height: 10 }); diff.data.fill(200);
+    service.designTypst = async () => ({ record: await service.store.authorize(documentKey) as typeof record, documentKey, warnings: ["typst/document.typ:1:2: warning: unknown font family: helvetica"], diffs: [{ page: 1, png: PNG.sync.write(diff) }] });
+    const reply = await call("design_typst", { title: "Recreated report", typst: "x" });
+    const data = reply.structuredContent as Record<string, any>;
+    assert.deepEqual(data.typst_warnings, ["typst/document.typ:1:2: warning: unknown font family: helvetica"]);
+    assert.deepEqual([data.comparison.pass, data.comparison.diff_images], [false, [1]]);
+    assert.match(data.comparison.rule, /missing_pct[\s\S]*largest_patch_px[\s\S]*red is only in the source/);
+    assert.match(data.preview, /Some pages differ from their source pages/);
+    const content = reply.content as { type: string; text?: string }[];
+    assert.deepEqual(content.map((c) => c.type), ["text", "image", "text", "image"]);
+    assert.match(content[2]!.text!, /^Difference image of page 1: red only in the source/);
   } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 

@@ -1,9 +1,13 @@
 import { spawn } from "node:child_process";
 
 export class ToolError extends Error {}
-export async function run(binary: string, args: string[], cwd: string, timeoutMs = 60000): Promise<string> {
+export async function run(binary: string, args: string[], cwd: string, timeoutMs = 60000, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  return (await execute(binary, args, cwd, timeoutMs, env)).stdout;
+}
+// run(), also returning what the program printed on stderr (its warnings).
+export async function execute(binary: string, args: string[], cwd: string, timeoutMs = 60000, env: NodeJS.ProcessEnv = process.env): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(binary, args, { cwd, shell: false, env: { ...process.env, WORDCRAFT_NO_PREFS: "1", WORDCRAFT_REGION: "en-GB" }, stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawn(binary, args, { cwd, shell: false, env: { ...env, WORDCRAFT_NO_PREFS: "1", WORDCRAFT_REGION: "en-GB" }, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "", exceeded = false, timedOut = false;
     const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, timeoutMs);
     proc.stdout.on("data", (b: Buffer) => {
@@ -15,10 +19,19 @@ export async function run(binary: string, args: string[], cwd: string, timeoutMs
       clearTimeout(timer);
       if (timedOut) reject(new ToolError(`${binary} exceeded the ${timeoutMs}ms time limit`));
       else if (exceeded) reject(new ToolError(`${binary} output exceeded its safety limit`));
-      else if (code !== 0) reject(new ToolError(`${binary} failed (exit ${code}): ${stderr.slice(0, 4000)}`));
-      else resolve(stdout);
+      else if (code !== 0) reject(Object.assign(new ToolError(`${binary} failed (exit ${code}): ${stderr.slice(0, 4000)}`), { stderr }));
+      else resolve({ stdout, stderr });
     });
   });
+}
+// Typst downloads @preview packages over HTTPS, through the proxy its environment
+// names. Its subprocesses get a proxy at a closed local port, no proxy exceptions
+// and none of the user's TYPST_* settings (package folders, root, features), so
+// nothing they compile can download anything or find packages outside Doculizer's.
+export const BLOCKED_PROXY = "http://127.0.0.1:9";
+export function offlineEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const kept = Object.entries(env).filter(([name]) => !/^(typst_.*|(https?|all|no)_proxy)$/i.test(name));
+  return { ...Object.fromEntries(kept), ...Object.fromEntries(["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"].map((name) => [name, BLOCKED_PROXY])) };
 }
 export class Gate {
   private active = 0;

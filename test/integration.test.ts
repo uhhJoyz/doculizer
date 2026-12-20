@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { unzipSync, strFromU8 } from "fflate";
 import { DocumentService, comparePng, pngSize } from "../src/service.js";
@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { sample, testConfig } from "./helpers.js";
 import { defaultPalette } from "../src/preference-defaults.js";
+import { PREAMBLE, pageCall, pageFunction, rotatedCall, type ReadPage, type ReadWord } from "./recreation.js";
 
 const enabled = process.env.DOCULIZER_INTEGRATION === "1";
 test("real Typst and WordCraft: multipage designs, both exports, native content, palette, idempotency and render parity", { skip: !enabled, timeout: 240000 }, async () => {
@@ -274,5 +275,128 @@ test("source files: a Typst PDF and a WordCraft DOCX open, read in every mode, a
     assert.deepEqual((await read(docx!.source_key, "tables")).pages[0].tables[0].rows, [["Item", "Cost"], ["Paper", "4"], ["Ink", "9"]]);
     const docxPage = await service.pagePreview(service.sources.pageSource(await service.store.authorizeSource(docx!.source_key)), 1);
     assert.ok(docxPage.page_width > 1000, "the reference PDF renders");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Typst designs are sandboxed: no reading outside typst/, no package downloads or user package folders", { skip: !enabled, timeout: 180000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
+  await service.init();
+  const saved = { ...process.env };
+  try {
+    const design = (typst: string) => service.designTypst({ title: "Sandbox", typst });
+    await assert.rejects(design('#read("/etc/passwd")'), /file not found[\s\S]*can read only document\.typ and its assets/);
+    await assert.rejects(design('#image("../record.json")'), /escape the project root/);
+    await assert.rejects(design('#read("../../preferences.json")'), /escape the project root/);
+    await assert.rejects(design('#page(width: 1600pt, height: 100pt)[Too wide to render]'), /Page 1 is 1600 x 100 pt; a Typst design's pages may be at most 1584 pt/);
+    // User package folders that Typst would otherwise use: a cached @preview package
+    // and a @local one, each importable by Typst run without Doculizer's sandbox.
+    const cache = join(dir, "user-cache"), local = join(dir, "user-packages");
+    for (const [root, ns, name] of [[cache, "preview", "example"], [local, "local", "fake"]] as const) {
+      const pkg = join(root, ns, name, "0.1.0");
+      await mkdir(pkg, { recursive: true });
+      await writeFile(join(pkg, "typst.toml"), `[package]\nname = "${name}"\nversion = "0.1.0"\nentrypoint = "lib.typ"\nauthors = ["test"]\nlicense = "MIT"\ndescription = "test"\n`);
+      await writeFile(join(pkg, "lib.typ"), "#let add(a, b) = a + b\n");
+    }
+    await writeFile(join(dir, "plain.typ"), '#import ("@prev" + "iew/example:0.1.0"): add\n#import "@local/fake:0.1.0"\n#add(1, 2)\n');
+    await run(cfg.typst, ["compile", "plain.typ", "plain.pdf"], dir, 60000, { ...process.env, TYPST_PACKAGE_CACHE_PATH: cache, TYPST_PACKAGE_PATH: local });
+    Object.assign(process.env, { TYPST_PACKAGE_CACHE_PATH: cache, TYPST_PACKAGE_PATH: local, NO_PROXY: "*", no_proxy: "*" });
+    // An import built at run time passes the early check; it must still fail offline.
+    await assert.rejects(design('#import ("@prev" + "iew/example:0.1.0"): add\n#add(1, 2)'), /failed to download package[\s\S]*nothing is downloaded/);
+    await assert.rejects(design('#import ("@lo" + "cal/fake:0.1.0"): add\n#add(1, 2)'), /package not found|not found/);
+    assert.deepEqual((await readdir(dir)).filter((f) => /^[a-f0-9]{32}$/.test(f)), [], "failed designs leave no job");
+    if (cfg.typstPackages) {
+      const { record } = await service.designTypst({ title: "Bundled", typst: '#import "@doculizer/meander:0.4.6"\nBundled packages load.' });
+      const job = service.store.dir(record.id);
+      assert.deepEqual(await readdir(join(job, "typst")), ["document.typ"], "the readable folder holds only the design's own files");
+      assert.deepEqual(await readdir(join(job, "package-cache")), [], "nothing was downloaded");
+    }
+  } finally {
+    for (const name of ["TYPST_PACKAGE_CACHE_PATH", "TYPST_PACKAGE_PATH", "NO_PROXY", "no_proxy"]) if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name];
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("recreations in Typst pass the source comparison; rotate, merge, reorder, crop, skip and watermark by editing the Typst; visual Word export", { skip: !enabled, timeout: 300000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
+  await service.init();
+  try {
+    const red = new PNG({ width: 40, height: 20 });
+    for (let i = 0; i < red.data.length; i += 4) red.data.set([200, 30, 30, 255], i);
+    await writeFile(join(dir, "red.png"), PNG.sync.write(red));
+    await writeFile(join(dir, "fixture.typ"), [
+      '#set document(title: "Fixture report")', '#set page(paper: "a4", margin: 72pt)', '#set text(font: "Noto Sans", size: 11pt)',
+      '#text(size: 18pt, weight: "bold", fill: rgb("#163B50"))[Quarterly fixture]', "Plain paragraph text for reading order, long enough to wrap onto a second line of the page so that recreation is tested properly.",
+      '#table(columns: (120pt, 80pt), stroke: 0.8pt + rgb("#333333"), fill: (x, y) => if y == 0 { rgb("#EAF4F5") }, [*Item*], [*Cost*], [Paper], [4], [_Ink_], [9])',
+      '#image("red.png", width: 100pt)', '#rect(width: 200pt, height: 30pt, fill: rgb("#087E8B"))', '#circle(radius: 12pt, fill: rgb("#BA3862"), stroke: 1pt + rgb("#312456"))',
+      '#page(flipped: true)[Landscape page with a #text(fill: rgb("#BA3862"))[colored] word. #place(top + left, dx: 300pt, dy: 300pt, rotate(-30deg, origin: bottom + left)[Tilted note])]',
+    ].join("\n\n"));
+    await run(cfg.typst, ["compile", ...cfg.fontPaths.flatMap((p) => ["--font-path", p]), "fixture.typ", "fixture.pdf"], dir);
+    await writeFile(join(dir, "notes.md"), "# Quarterly notes\n\nSome **bold** text and a list:\n\n- first\n- second\n");
+    await run(cfg.wordcraft, ["convert", "notes.md", "notes.docx"], dir);
+    const { sources } = await service.sources.open([{ path: join(dir, "fixture.pdf") }, { path: join(dir, "notes.docx") }]);
+    const [fixtureKey, notesKey] = (sources as Record<string, any>[]).map((s) => s.source_key as string);
+    // What the agent reads per page: words, vectors and images (exported as PNG files).
+    const read = async (key: string) => {
+      const [words, vectors, images] = [await service.sources.read(key, "words"), await service.sources.read(key, "vectors"), await service.sources.read(key, "images")] as Record<string, any>[];
+      return (words!.pages as ReadPage[]).map((p, k) => ({ ...p, vectors: vectors!.pages[k].vectors, images: images!.pages[k].images })) as ReadPage[];
+    };
+    const [fixture, notes] = [await read(fixtureKey!), await read(notesKey!)];
+    assert.ok(fixture[0]!.vectors!.some((v) => v.kind === "path"), "the circle is a path");
+    assert.deepEqual(fixture[1]!.words!.filter((w) => w.angle).map((w) => [w.text, w.angle, w.origin![0]]), [["Tilted", -30, 372], ["note", -30, fixture[1]!.words!.find((w) => w.text === "note")!.origin![0]]], "turned words carry their baseline's start (72 pt margin + 300 pt)");
+    const assets: { name: string; path: string }[] = [];
+    const functions = (prefix: string, pages: ReadPage[], drop = "") => pages.map((p) => pageFunction(`${prefix}${p.page}`, { ...p, words: p.words!.filter((w) => w.text !== drop) }, (image, i) => {
+      const name = `${prefix}${p.page}-${i + 1}.png`;
+      if (!assets.some((a) => a.name === name)) assets.push({ name, path: image.path });
+      return name;
+    })).join("");
+    const typst = PREAMBLE + functions("fixture", fixture) + functions("notes", notes);
+    const [a4, landscape, notesSize] = [[595.28, 841.89], [841.89, 595.28], [notes[0]!.width_pt, notes[0]!.height_pt]] as const;
+    const recreate = (body: string, compare_to: Record<string, unknown>, prefix = typst) => service.designTypst({ title: "Fixture recreation", typst: prefix + body, assets, compare_to });
+    const passes = async (label: string, body: string, compare_to: Record<string, unknown>) => {
+      const made = await recreate(body, compare_to);
+      assert.equal(made.record.comparison!.pass, true, `${label}: ${JSON.stringify(made.record.comparison)}`);
+      assert.equal(made.diffs.length, 0);
+      return made;
+    };
+
+    const whole = await passes("recreation", pageCall("fixture1", ...a4) + pageCall("fixture2", ...landscape), { sources: [{ source_key: fixtureKey }] });
+    assert.deepEqual(whole.record.comparison!.pages.map((p) => [p.page, p.source_page, p.size_match, p.text_chars]), [[1, 1, true, { source: 141, design: 141 }], [2, 2, true, { source: 40, design: 40 }]]);
+    assert.deepEqual(whole.record.sizes, [[...a4], [...landscape]]);
+    assert.deepEqual(whole.warnings, []);
+    assert.deepEqual((await readdir(join(service.store.dir(whole.record.id), "typst"))).sort(), ["document.typ", "fixture1-1.png"], "only the Typst and its assets are readable; never the source PDF");
+
+    // A careless recreation: a word left out and the title recolored.
+    const broken = await recreate(pageCall("fixture1", ...a4), { sources: [{ source_key: fixtureKey, pages: [1] }] }, PREAMBLE + functions("fixture", fixture, "Paper").replace('rgb("#163b50")', 'rgb("#2050c0")'));
+    const [check] = broken.record.comparison!.pages;
+    assert.equal(check!.pass, false); assert.ok(check!.largest_patch_px! > 40 && check!.missing_pct! > 0);
+    const paper = fixture[0]!.words!.find((w) => w.text === "Paper")!, title = fixture[0]!.words![0]!;
+    const covers = (word: ReadWord & { y?: number; width?: number }) => check!.differences!.some((d) => d.x <= word.x + 2 && d.x + d.width >= word.x + 2 && d.y <= word.baseline && d.y + d.height >= word.baseline - 4);
+    assert.ok(covers(paper) && covers(title), `differences mark the missing word and the recolored title: ${JSON.stringify(check!.differences)}`);
+    assert.deepEqual(broken.diffs.map((d) => d.page), [1]);
+    assert.equal(pngSize(broken.diffs[0]!.png).width, Math.ceil(a4[0] * cfg.dpi / 72));
+
+    await passes("rotate", rotatedCall("fixture1", ...a4) + pageCall("fixture2", ...landscape), { sources: [{ source_key: fixtureKey }], pages: [{ page: 1, rotate: 90 }] });
+    const merged = await passes("merge", pageCall("fixture1", ...a4) + pageCall("fixture2", ...landscape) + pageCall("notes1", ...notesSize), { sources: [{ source_key: fixtureKey }, { source_key: notesKey }] });
+    await passes("reorder", pageCall("fixture2", ...landscape) + pageCall("fixture1", ...a4), { sources: [{ source_key: fixtureKey, pages: [2, 1] }] });
+    const table = { x: 60, y: 135, width: 230, height: 70 };
+    await passes("crop", `#page(width: ${table.width}pt, height: ${table.height}pt, margin: 0pt, place(top + left, dx: ${-table.x}pt, dy: ${-table.y}pt, block(width: ${a4[0]}pt, height: ${a4[1]}pt, fixture1())))\n`, { sources: [{ source_key: fixtureKey, pages: [1] }], pages: [{ page: 1, crop: table }] });
+    await passes("cover page", `#page(width: ${a4[0]}pt, height: ${a4[1]}pt, align(center + horizon, text(size: 30pt, "Cover")))\n` + pageCall("fixture1", ...a4), { sources: [{ source_key: fixtureKey, pages: [1] }], pages: [{ page: 1, skip: true }] });
+    const watermark = `, background: place(center + horizon, rotate(-45deg, text(size: 90pt, fill: rgb(200, 30, 30, 60), "DRAFT")))`;
+    const marked = pageCall("fixture1", ...a4, watermark) + pageCall("fixture2", ...landscape, watermark);
+    const area = (w: number, h: number) => ({ x: w / 2 - 200, y: h / 2 - 200, width: 400, height: 400, allow: "added" });
+    await passes("watermark", marked, { sources: [{ source_key: fixtureKey }], pages: [{ page: 1, regions: [area(...a4)] }, { page: 2, regions: [area(...landscape)] }] });
+    const unannounced = await recreate(marked, { sources: [{ source_key: fixtureKey }] });
+    assert.equal(unannounced.record.comparison!.pass, false, "without its region the watermark is extra ink");
+    assert.ok(unannounced.record.comparison!.pages.every((p) => p.extra_pct! > 0 && p.missing_pct === 0));
+
+    // The merged recreation mixes portrait and landscape pages: its visual Word file keeps each page's size.
+    const key = merged.documentKey;
+    const visual = await service.export(key, "visual");
+    assert.equal(visual.info.page_count, 3); assert.match(visual.info.verification, /All 3 pages checked/);
+    await assert.rejects(service.export(key, "editable"), /not available yet/);
+    const zoom = await service.pagePreview(service.designPages(merged.record), 2, { x: 100, y: 100, width: 200, height: 100 }, 2);
+    assert.deepEqual([pngSize(zoom.png).width, pngSize(zoom.png).height], [400, 200]);
+    const files = await service.saveFiles(key, ["pdf", "typst", "docx_visual"]);
+    assert.equal(await readFile(files[1]!.path, "utf8"), typst + pageCall("fixture1", ...a4) + pageCall("fixture2", ...landscape) + pageCall("notes1", ...notesSize));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

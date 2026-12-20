@@ -279,13 +279,25 @@ export class SourceService {
       full: async (page) => {
         const file = join(dir, `page-${page}.png`);
         try { return await readFile(file); } catch { /* not rendered yet */ }
-        return this.gate.use(async () => {
-          const temp = `page-${page}-${randomUUID()}.png`;
-          try { await compile(page, this.cfg.dpi, temp); await rename(join(dir, temp), file); }
-          finally { await rm(join(dir, temp), { force: true }); }
-          return readFile(file);
-        });
+        await this.gate.use(() => this.renderPages(record, [page]));
+        return readFile(file);
       },
     };
+  }
+  // Render pages at the preview resolution into the job's page-N.png cache, all
+  // missing ones in one Typst run. The caller holds a renderer slot.
+  async renderPages(record: SavedSource, pages: number[]) {
+    const dir = this.store.dir(record.id), missing: number[] = [];
+    for (const page of new Set(pages)) if (!(await stat(join(dir, `page-${page}.png`)).catch(() => null))) missing.push(page);
+    if (!missing.length) return;
+    const stem = `render-${randomUUID()}`;
+    await writeFile(join(dir, `${stem}.typ`), `#set page(width: auto, height: auto, margin: 0pt)\n${missing.map((page) => `#page(image("${record.source.pdf}", page: ${page}))`).join("\n")}\n`, { mode: 0o600 });
+    try {
+      await this.typst(["compile", "--root", dir, "--format", "png", "--ppi", String(this.cfg.dpi), `${stem}.typ`, `${stem}-{p}.png`], dir);
+      for (const [i, page] of missing.entries()) await rename(join(dir, `${stem}-${i + 1}.png`), join(dir, `page-${page}.png`));
+    } finally {
+      await rm(join(dir, `${stem}.typ`), { force: true });
+      for (let i = 1; i <= missing.length; i++) await rm(join(dir, `${stem}-${i}.png`), { force: true });
+    }
   }
 }

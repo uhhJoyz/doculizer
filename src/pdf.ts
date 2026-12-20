@@ -135,6 +135,7 @@ export interface FontInfo { bold: boolean; italic: boolean; ascent: number; desc
 export interface Word {
   text: string; x: number; y: number; width: number; height: number; baseline: number; size: number;
   font: string; bold?: true; italic?: true; color: string | null; angle?: number; invisible?: true;
+  origin?: [x: number, y: number]; // where a turned word's baseline starts (its box is the turned glyphs' bounds)
 }
 export interface Shape {
   kind: "line" | "rect" | "path"; x: number; y: number; width: number; height: number;
@@ -317,7 +318,7 @@ function words(glyphs: Glyph[]): Word[] {
       current.word.text += g.text; current.glyph = g; current.corners.push(...g.corners);
       continue;
     }
-    current = { word: { text: g.text, x: 0, y: 0, width: 0, height: 0, baseline: r2(g.oy), size: r2(g.size), font: g.font, color: g.color, ...Math.abs(g.angle) > 0.5 ? { angle: r2(g.angle) } : {}, ...g.invisible ? { invisible: true as const } : {} }, glyph: g, corners: [...g.corners] };
+    current = { word: { text: g.text, x: 0, y: 0, width: 0, height: 0, baseline: r2(g.oy), size: r2(g.size), font: g.font, color: g.color, ...Math.abs(g.angle) > 0.5 ? { angle: r2(g.angle), origin: [r2(g.ox), r2(g.oy)] as [number, number] } : {}, ...g.invisible ? { invisible: true as const } : {} }, glyph: g, corners: [...g.corners] };
     out.push(current);
   }
   return out.map(({ word, corners }) => {

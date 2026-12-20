@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "doculizer",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Design palette-aware Typst documents on your computer and export them to Word through WordCraft.",
   "keywords": [
     "documents",
@@ -15,7 +15,7 @@
       "interface": {
         "displayName": "Doculizer",
         "shortDescription": "Typst designs, WordCraft Word exports",
-        "longDescription": "Save document defaults, design with configurable palettes and images drawn in VectorCraft, read your own PDF, Word and text files, and save PDF, Word or both to your Documents folder. Typst, WordCraft, VectorCraft, fonts and the servers are bundled and run locally. Visual Word exports contain page images rather than editable text; editable exports may differ in layout.",
+        "longDescription": "Save document defaults, design with configurable palettes and images drawn in VectorCraft, read your own PDF, Word and text files, recreate them page for page in Typst (to copy, merge, split, rotate, crop or watermark them, each page checked against the original), and save PDF, Word or both to your Documents folder. Typst, WordCraft, VectorCraft, fonts and the servers are bundled and run locally. Visual Word exports contain page images rather than editable text; editable exports may differ in layout.",
         "category": "Productivity",
         "brandColor": "#087E8B",
         "defaultPrompt": [

@@ -1,7 +1,8 @@
 // End-to-end check of a built plugin folder: launch both of its servers exactly
 // as its .mcp.json tells ChatGPT Desktop to, draw artwork with VectorCraft, then design, export,
 // preview (and zoom into) and save a real document that contains it, once with text wrapped
-// around it, then open the saved PDF and Word files as source files and read them back.
+// around it, then open the saved PDF and Word files as source files and read them back,
+// and recreate a Typst-made PDF page for page with design_typst, checked against it.
 // Uses temporary data and output folders; the user's own files are untouched.
 //
 //   <plugin>/runtime/node build/smoke.mjs <plugin>
@@ -12,6 +13,7 @@ import { strFromU8, unzipSync } from "fflate";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import proposal from "../examples/proposal.json" with { type: "json" };
+import { PREAMBLE, pageCall, pageFunction, rotatedCall, type ReadPage } from "../test/recreation.js";
 
 const plugin = resolve(process.argv[2] ?? ".");
 const servers = (JSON.parse(await readFile(join(plugin, ".mcp.json"), "utf8")) as { mcpServers: Record<string, { command: string; args: string[]; cwd: string }> }).mcpServers;
@@ -40,9 +42,9 @@ try {
   await Promise.all([doculizer.ready, vectorcraft.ready]);
   const docs = doculizer.client, art = vectorcraft.client;
   const tools = (await docs.listTools()).tools.map((t) => t.name).sort(), artTools = (await art.listTools()).tools.map((t) => t.name);
-  check(tools.length === 14 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
+  check(tools.length === 15 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables", "design_typst"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
   for (const dir of ["standard_fonts", "cmaps", "wasm", "iccs"]) check((await stat(join(plugin, "pdfjs", dir))).isDirectory(), `pdf.js data ${dir} missing`);
-  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
+  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
   check(["draw_shape", "export", "render_preview"].every((t) => artTools.includes(t)), `VectorCraft tools missing: ${artTools}`);
   step(`connected; ${tools.length} Doculizer tools, ${artTools.length} VectorCraft tools`);
   check((await call(docs, "get_preferences")).structuredContent.status === "not_configured", "fresh data dir should be unconfigured");
@@ -117,6 +119,34 @@ try {
   const csv = (await call(docs, "save_tables", { source_key: pdfSource!.source_key })).structuredContent.saved as { path: string }[];
   check(csv.length === 1 && (await readFile(csv[0]!.path, "utf8")).startsWith("Workstream,Allocation,Timing\r\n"), `save_tables: ${JSON.stringify(csv)}`);
   step(`opened the saved PDF and Word files as sources; read text, words, tables and structure; previewed a source page; saved a table as CSV`);
+  // A Typst design (two pages, A4 and landscape), saved, opened as a source and
+  // recreated from its words, vectors and images, then turned: each checked.
+  const sourceTypst = ['#set document(title: "Smoke source")', '#set page(paper: "a4", margin: 60pt)', '#set text(font: "Noto Sans", size: 11pt)',
+    '#text(size: 20pt, weight: "bold", fill: rgb("#163B50"))[Recreation check]', "Every page of a recreation is compared with its source page.",
+    '#table(columns: 2, stroke: 0.6pt + rgb("#506975"), [*Kind*], [*Result*], [Text], [Matched], [Shapes], [Matched])', '#circle(radius: 10pt, fill: rgb("#087E8B"))',
+    "#page(flipped: true)[Landscape page two.]"].join("\n\n");
+  const original = (await call(docs, "design_typst", { title: "Smoke source", typst: sourceTypst })).structuredContent;
+  check(original.kind === "typst" && original.page_count === 2 && !original.comparison, `design_typst: ${JSON.stringify(original)}`);
+  const [originalPdf, originalTyp] = (await call(docs, "save_files", { document_key: original.document_key, files: ["pdf", "typst"] })).structuredContent.saved as { path: string }[];
+  check((await readFile(originalTyp!.path, "utf8")) === sourceTypst, "saved Typst source should be the design's");
+  const opened2 = (await call(docs, "open_source", { files: [{ path: originalPdf!.path }] })).structuredContent.sources[0];
+  const pagesRead = [await read(opened2.source_key, "words"), await read(opened2.source_key, "vectors"), await read(opened2.source_key, "images")];
+  const readPages = (pagesRead[0]!.pages as ReadPage[]).map((p, k) => ({ ...p, vectors: pagesRead[1]!.pages[k].vectors, images: pagesRead[2]!.pages[k].images })) as ReadPage[];
+  const recreation = PREAMBLE + readPages.map((p) => pageFunction(`p${p.page}`, p, () => "unused.png")).join("");
+  const sizes = readPages.map((p) => [p.width_pt, p.height_pt] as const);
+  const recreated = await call(docs, "design_typst", { title: "Smoke recreation", typst: recreation + pageCall("p1", ...sizes[0]!) + pageCall("p2", ...sizes[1]!), compare_to: { sources: [{ source_key: opened2.source_key }] } });
+  check(recreated.structuredContent.comparison?.pass === true, `recreation comparison: ${JSON.stringify(recreated.structuredContent.comparison)}`);
+  const turned = await call(docs, "design_typst", { title: "Smoke turned", typst: recreation + rotatedCall("p1", ...sizes[0]!), compare_to: { sources: [{ source_key: opened2.source_key, pages: [1] }], pages: [{ page: 1, rotate: 90 }] } });
+  check(turned.structuredContent.comparison?.pass === true && turned.structuredContent.comparison.pages[0].rotate === 90, `rotated comparison: ${JSON.stringify(turned.structuredContent.comparison)}`);
+  const wrong = await docs.callTool({ name: "design_typst", arguments: { title: "Smoke wrong", typst: recreation.replace("Recreation", "Recreating") + pageCall("p1", ...sizes[0]!), compare_to: { sources: [{ source_key: opened2.source_key, pages: [1] }] } } }, undefined, { timeout: 240000 });
+  check((wrong.structuredContent as Record<string, any>)?.comparison?.pass === false && (wrong.content as { type: string }[]).filter((c) => c.type === "image").length === 2, "a wrong word should fail with a difference image");
+  for (const [typst, message] of [['#read("/etc/passwd")', /file not found/], ['#import ("@prev" + "iew/example:0.1.0"): add', /failed to download package/], ['#import "@preview/example:0.1.0"', /bundled with Doculizer/]] as const) {
+    const refused = await docs.callTool({ name: "design_typst", arguments: { title: "Smoke sandbox", typst } }, undefined, { timeout: 240000 });
+    check(refused.isError && message.test(JSON.stringify(refused.content)), `sandbox should refuse ${typst}: ${JSON.stringify(refused.content)}`);
+  }
+  const recreatedVisual = (await call(docs, "export_docx", { document_key: recreated.structuredContent.document_key, mode: "visual" })).structuredContent.export;
+  check(/All 2 pages checked/.test(recreatedVisual.verification), recreatedVisual.verification);
+  step("design_typst: recreated a Typst PDF page for page and turned a page, both passing the comparison; a wrong word failed; sandbox refused /etc/passwd and package downloads; visual Word export of a portrait and landscape recreation");
   const shown = await call(docs, "show_document", { document_key: key });
   const previews = (shown._meta as Record<string, string[]>)["doculizer/previews"]!;
   check(previews.length === pages && previews.every((p) => p.startsWith("data:image/png;base64,")), "preview card needs every page inline");
