@@ -2,11 +2,13 @@
 // as its .mcp.json tells ChatGPT Desktop to, draw artwork with VectorCraft, then design, export,
 // preview (and zoom into) and save a real document that contains it, once with text wrapped
 // around it, then open the saved PDF and Word files as source files and read them back,
-// and recreate a Typst-made PDF page for page with design_typst, checked against it, and
+// check them for the user's edits (then edit the Word file and find the edit), and
+// recreate a Typst-made PDF page for page with design_typst, checked against it, and
 // export that recreation as an editable Word copy, checked page by page.
 // Uses temporary data and output folders; the user's own files are untouched.
 //
 //   <plugin>/runtime/node build/smoke.mjs <plugin>
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -43,9 +45,9 @@ try {
   await Promise.all([doculizer.ready, vectorcraft.ready]);
   const docs = doculizer.client, art = vectorcraft.client;
   const tools = (await docs.listTools()).tools.map((t) => t.name).sort(), artTools = (await art.listTools()).tools.map((t) => t.name);
-  check(tools.length === 15 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables", "design_typst"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
+  check(tools.length === 16 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables", "design_typst", "check_user_edits"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
   for (const dir of ["standard_fonts", "cmaps", "wasm", "iccs"]) check((await stat(join(plugin, "pdfjs", dir))).isDirectory(), `pdf.js data ${dir} missing`);
-  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
+  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md", "user-edits.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
   check(["draw_shape", "export", "render_preview"].every((t) => artTools.includes(t)), `VectorCraft tools missing: ${artTools}`);
   step(`connected; ${tools.length} Doculizer tools, ${artTools.length} VectorCraft tools`);
   check((await call(docs, "get_preferences")).structuredContent.status === "not_configured", "fresh data dir should be unconfigured");
@@ -120,6 +122,15 @@ try {
   const csv = (await call(docs, "save_tables", { source_key: pdfSource!.source_key })).structuredContent.saved as { path: string }[];
   check(csv.length === 1 && (await readFile(csv[0]!.path, "utf8")).startsWith("Workstream,Allocation,Timing\r\n"), `save_tables: ${JSON.stringify(csv)}`);
   step(`opened the saved PDF and Word files as sources; read text, words, tables and structure; previewed a source page; saved a table as CSV`);
+  // The user's own edit to the delivered Word file, with the bundled WordCraft: found and mapped to its block.
+  const unchanged = (await call(docs, "check_user_edits", { document_key: key })).structuredContent;
+  check(unchanged.checked === 4 && unchanged.modified === 0, `check_user_edits before editing: ${JSON.stringify(unchanged)}`);
+  const budget = 5 + 3; // the proposal's "Illustrative budget" heading, after the three blocks added above
+  execFileSync(join(plugin, "tools", `wordcraft-cli${process.platform === "win32" ? ".exe" : ""}`), ["run", "--file", wordPath, "--cmd", 'select.text={"text":"Illustrative"}', "--cmd", 'text.insert={"text":"Indicative"}', "--save", wordPath], { env: { ...process.env, WORDCRAFT_NO_PREFS: "1" }, stdio: "pipe" });
+  const edits = (await call(docs, "check_user_edits", { document_key: key })).structuredContent;
+  const change = edits.files.find((f: { file: string }) => f.file === "docx_editable")?.changes?.[0];
+  check(edits.modified === 1 && change?.where.block === budget && change.after === "Indicative budget", `check_user_edits after editing: ${JSON.stringify(edits)}`);
+  step(`check_user_edits: 4 saved files unchanged, then the user's edit to the Word file found in block ${budget}`);
   // A Typst design (two pages, A4 and landscape), saved, opened as a source and
   // recreated from its words, vectors and images, then turned: each checked.
   const sourceTypst = ['#set document(title: "Smoke source")', '#set page(paper: "a4", margin: 60pt)', '#set text(font: "Noto Sans", size: 11pt)',

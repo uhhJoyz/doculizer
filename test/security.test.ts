@@ -62,14 +62,16 @@ test("saved files get portable names, never overwrite, and require the requested
     await assert.rejects(readdir(cfg.outputDir), { code: "ENOENT" });
     await assert.rejects(service.saveFiles(documentKey, ["pdf"], "relative/folder"), /absolute/);
     record.exports.editable = { mode: "editable", file: "document-editable.docx", warnings: [], page_count: 1, verification: "" }; await service.store.save(record);
-    const first = await service.saveFiles(documentKey, ["pdf", "docx_editable", "typst", "spec", "pdf"]);
+    await assert.rejects(service.saveFiles(documentKey, ["docx_editable"]), /made by an earlier version of Doculizer.*export_docx.*nothing was saved/, "an editable export without bookmarks is made again first");
+    record.exports.editable.bookmarks = true; await service.store.save(record);
+    const { saved: first } = await service.saveFiles(documentKey, ["pdf", "docx_editable", "typst", "spec", "pdf"]);
     assert.deepEqual(first.map(({ file, path }) => [file, path]), [
       ["pdf", join(cfg.outputDir, "Q3 Budget Plan.pdf")], ["docx_editable", join(cfg.outputDir, "Q3 Budget Plan (editable).docx")],
       ["typst", join(cfg.outputDir, "Q3 Budget Plan.typ")], ["spec", join(cfg.outputDir, "Q3 Budget Plan (spec).json")],
     ]);
     assert.equal(await readFile(first[0]!.path, "utf8"), "content of document.pdf");
     await writeFile(join(cfg.outputDir, "Q3 Budget Plan (2).pdf"), "the user's own file");
-    const other = join(cfg.dataDir, "Elsewhere"), second = await service.saveFiles(documentKey, ["pdf"]), third = await service.saveFiles(documentKey, ["pdf"], other);
+    const other = join(cfg.dataDir, "Elsewhere"), { saved: second } = await service.saveFiles(documentKey, ["pdf"]), { saved: third } = await service.saveFiles(documentKey, ["pdf"], other);
     assert.equal(second[0]!.path, join(cfg.outputDir, "Q3 Budget Plan (3).pdf"));
     assert.equal(await readFile(join(cfg.outputDir, "Q3 Budget Plan (2).pdf"), "utf8"), "the user's own file");
     assert.equal(third[0]!.path, join(other, "Q3 Budget Plan.pdf"));

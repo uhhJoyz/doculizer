@@ -21,7 +21,7 @@ Every page of the recreation passes `design_typst`'s comparison with the source 
 3. Write the Typst: one function per page placing every element at its position, then one `#page` call per page at the source page's exact size (template below).
 4. Call `design_typst` with `title`, `typst`, `assets` (each exported image as `{ "name": "p1-1.png", "path": "<path read_source returned>" }`) and `compare_to: { "sources": [{ "source_key": "…" }] }`.
 5. Study `comparison`: per page `pass`, `missing_pct` (source ink the recreation lacks), `extra_pct` (recreation ink the source lacks), `largest_patch_px`, `text_chars` and `differences` (the largest unmatched areas, in points). Difference images come with the first failing pages: red is only in the source, blue only in the recreation, purple is in both with different colors, grey matched. Zoom into the same `region` of the design (`document_key`) and the source (`source_key`) with `get_page_preview` to see what differs.
-6. Fix the Typst and call `design_typst` again, until `comparison.pass` is true. Stop after five rounds for a part: then tell the user which pages still differ, by how much and how (from the differences and diff images), and ask whether to deliver it as is.
+6. Fix the Typst and call `design_typst` again with `replaces` set to the failed attempt's `document_key` (it is discarded, so retries don't fill storage), until `comparison.pass` is true. Stop after five rounds for a part: then tell the user which pages still differ, by how much and how (from the differences and diff images), and ask whether to deliver it as is.
 
 A page with `has_text_layer: false` is a scan or photo of a page: its text can't be read as text yet. Place the page's embedded image (from `read_source` `images`) as that page's content and tell the user its text isn't selectable.
 
@@ -55,7 +55,7 @@ A page with `has_text_layer: false` is a scan or photo of a page: its text can't
 
 ## Page operations
 
-Recreate and verify the files first. Then take the verified Typst (`get_document` returns it with its asset names; keep the asset list) and edit the page calls. `compare_to` keeps checking every unchanged page against its original: the listed files' pages, in order, pair with the design's pages. Pages marked `skip` take none.
+Recreate and verify the files first. Then take the verified Typst (`get_document` returns it with its asset names; keep the asset list), edit the page calls and call `design_typst` with `revises` set to the recreation's `document_key`. `compare_to` keeps checking every unchanged page against its original: the listed files' pages, in order, pair with the design's pages. Pages marked `skip` take none.
 
 | Operation | Typst | compare_to |
 | --- | --- | --- |

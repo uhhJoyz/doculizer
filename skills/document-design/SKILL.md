@@ -1,7 +1,11 @@
 ---
 name: document-design
-description: Design polished documents with Typst, configurable color palettes, images drawn in VectorCraft, and WordCraft DOCX exports, and read the user's own PDF, Word and other text files. Use for proposals, reports, letters, resumes, guides, handouts and other designed documents, revisions of them, follow-up requests to export an existing Doculizer design to Word, reading, extracting from (text, tables, images, metadata) or rebuilding a user's files, recreating a file exactly in Typst, and PDF page operations (merge, split, extract, reorder, rotate, crop) and watermarks.
+description: Design polished documents with Typst, configurable color palettes, images drawn in VectorCraft, and WordCraft DOCX exports, and read the user's own PDF, Word and other text files. Use for proposals, reports, letters, resumes, guides, handouts and other designed documents, revisions of them (including folding in the user's own edits to delivered files), follow-up requests to export an existing Doculizer design to Word, reading, extracting from (text, tables, images, metadata) or rebuilding a user's files, recreating a file exactly in Typst, and PDF page operations (merge, split, extract, reorder, rotate, crop) and watermarks.
 ---
+
+## Every round about an existing document: the user's edits first
+
+Before anything else in a round about a document you designed earlier (a change, an export, a question, a new delivery), call `check_user_edits` with its latest `document_key` and the absolute paths of any copies the user mentions or attaches. The user may have edited the delivered PDF or Word file themselves. If anything changed: read every change, apply the edits faithfully to the canonical design (their exact wording, formatting and structure; never "fix" or restyle them) with `design_document` or `design_typst` and `revises`, check every page, then handle the rest of the request on top of that revision. Tell the user which edits were incorporated and which couldn't be represented, ask about conflicts and about comments or tracked changes their message doesn't already cover, and deliver again (saving never overwrites their file). Follow [reference/user-edits.md](reference/user-edits.md).
 
 ## Load defaults in every new conversation
 
@@ -20,7 +24,7 @@ Saved preferences are stored on this computer and persist across conversations a
    - For the Word file, call `export_docx` with `mode: "editable"`; don't ask first. When delivering it, say its line breaks and pagination may differ from the PDF. A `design_typst` design's Word file keeps the PDF's layout instead, in placed text boxes: name any page its check didn't pass. Make the visual Word file only when the user asks for one that looks exactly like the PDF (see [reference/word-exports.md](reference/word-exports.md)).
    - Save the deliverables in one `save_files` call (by default `pdf` and `docx_editable`). When the host names a folder for user-facing deliverables, such as the `outputs` folder ChatGPT Desktop gives each local chat, pass it as `directory` so the files are attached to the chat. Otherwise use a folder the user names, or omit `directory` for `Documents/Doculizer`.
    - Start the final reply with one link per saved file, using the paths `save_files` returned: `[Download <title> (PDF)](<path>)` and `[Download <title> (Word)](<path>)`. Never link the design's internal files. Then briefly state assumptions and which images were drawn and which generated.
-   - Attach both files again after every revision. Save the Typst source or spec JSON only on request. Saving never overwrites: an existing name gets a numbered suffix. The `show_document` preview card is optional.
+   - Attach both files again after every revision. Save the Typst source or spec JSON only on request. Saving never overwrites: an existing name gets a numbered suffix. Saved files are recorded so `check_user_edits` finds the user's later edits to them. The `show_document` preview card is optional.
 6. Keep `document_key` in context for follow-up exports; it identifies the exact immutable design.
 
 ## Page setup
@@ -33,13 +37,14 @@ Saved preferences are stored on this computer and persist across conversations a
 
 ## Revisions and failures
 
-- Use `get_document` to retrieve a design's complete specification. Modify only what the user requested, then call `design_document` to create a new revision. Keep prior versions unless the user chooses otherwise.
-- Saved files belong to the user and never expire. Designs stay available for revisions and exports for about a week; after that, recreate one from its specification or ask the user for the content.
+- Use `get_document` to retrieve a design's complete specification. Modify only what the user requested, then call `design_document` with `revises` set to the previous `document_key` to create a new revision. Keep prior versions unless the user chooses otherwise. Retrying an attempt that failed its checks and was never saved: pass `replaces` instead, which discards that attempt.
+- Saved files belong to the user and never expire. Designs stay available for revisions and exports for about a week; a design whose files were saved is restored with its own `document_key` for a year after that (`check_user_edits`, `get_document` and the other tools do it). Otherwise recreate one from its specification or ask the user for the content.
 - Unsupported layouts, equations, editing the user's original files in place and stock photo search are outside this version's tool surface. Raw Typst (`design_typst`) is for recreating files and page operations; new documents use `design_document`. Be explicit rather than inventing functionality.
 - If a renderer is unavailable, report the failure; do not fabricate a file or path.
 
 ## Reference files
 
+- [reference/user-edits.md](reference/user-edits.md): read at the start of every round about an existing document, or when the user mentions or attaches an edited copy: checking for their edits, reading each change and where it belongs, applying them faithfully, proposals and conflicts, and what to tell them.
 - [reference/images.md](reference/images.md): read before adding any image, and follow its protocol for every image: plan style and aspect ratio, draw, view zoomed, check composition and lettering, answer its four questions, place it beside its text with wrap where possible, and check the placed page.
 - [reference/color-vocabulary.md](reference/color-vocabulary.md): read whenever the request uses color words (bright, muted, pastel, warm…) or the user corrects colors you chose.
 - [reference/word-exports.md](reference/word-exports.md): read before delivering a Word file, including the editable copy of a `design_typst` design, or when the user asks for one that looks exactly like the PDF.

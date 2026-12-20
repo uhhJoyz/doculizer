@@ -37,10 +37,13 @@ test("custom palette and rich text map to native WordCraft properties; runs use 
   const para = doc.body[1]!;
   assert.equal(para.kind, "para");
   if (para.kind !== "para") throw new Error();
-  assert.equal(para.runs[0]!.len, Buffer.byteLength("café 👋"));
-  assert.equal(para.runs[0]!.props?.bold, true);
-  assert.equal(para.runs[0]!.props?.color, "#ABCD00");
-  assert.equal(para.runs[1]!.props?.link, "https://example.com");
+  // A hidden bookmark naming the block comes first: two object placeholders of three bytes each.
+  assert.deepEqual([para.runs[0], para.objects], [{ len: 6 }, [{ type: "bookmarkStart", name: "_Dz_0" }, { type: "bookmarkEnd", name: "_Dz_0" }]]);
+  assert.equal(para.text, "\ufffc\ufffccafé 👋 link");
+  assert.equal(para.runs[1]!.len, Buffer.byteLength("café 👋"));
+  assert.equal(para.runs[1]!.props?.bold, true);
+  assert.equal(para.runs[1]!.props?.color, "#ABCD00");
+  assert.equal(para.runs[2]!.props?.link, "https://example.com");
 });
 
 test("list items with several spans stay code, never markup with literal operators", () => {
@@ -54,8 +57,8 @@ test("subscript and superscript spans render with Typst sub/super and WordCraft 
   const typ = makeTypst(spec);
   assert.ok(typ.includes('text("H") + sub(text("2")) + text("O, x") + strong(super(text("2")))'), typ);
   const para = editableDocument(spec).body[1] as NativePara;
-  assert.deepEqual(para.runs.map((r) => r.props?.vertAlign), [undefined, "subscript", undefined, "superscript"]);
-  assert.equal(para.runs[3]!.props?.bold, true);
+  assert.deepEqual(para.runs.slice(1).map((r) => r.props?.vertAlign), [undefined, "subscript", undefined, "superscript"]);
+  assert.equal(para.runs[4]!.props?.bold, true);
 });
 
 test("image blocks need a path and alt text, have bounded width and count, and render in Typst and Word", () => {
@@ -73,9 +76,10 @@ test("image blocks need a path and alt text, have bounded width and count, and r
   const native = editableDocument(spec, [{ data: Buffer.from("png-bytes"), w: 200, h: 100 }]);
   const [, picture, caption] = native.body as NativePara[];
   assert.deepEqual(native.media, { "image-1.png": Buffer.from("png-bytes").toString("base64") });
-  assert.deepEqual(picture!.objects, [{ type: "image", media: "image-1.png", w: 200, h: 100, alt: "Library logo" }]);
+  assert.deepEqual(picture!.objects, [{ type: "bookmarkStart", name: "_Dz_0" }, { type: "bookmarkEnd", name: "_Dz_0" }, { type: "image", media: "image-1.png", w: 200, h: 100, alt: "Library logo" }]);
   assert.equal(picture!.props.align, "right"); assert.equal(picture!.props.keepNext, true);
-  assert.equal(caption!.text, '"Quoted" #panic()');
+  assert.equal(caption!.text, '\ufffc\ufffc"Quoted" #panic()');
+  assert.deepEqual(caption!.objects!.map((o) => o.name), ["_Dz_0_cap", "_Dz_0_cap"]);
   assert.throws(() => editableDocument(spec), /Missing raster/);
 });
 
@@ -113,13 +117,14 @@ test("wrapped images: wrap values, width bounds, which blocks wrap, meander in T
 
   const raster = (w: number) => ({ data: Buffer.from(`png-${w}`), w, h: w / 2 });
   const body = editableDocument(spec, [raster(194.9), raster(146.2), raster(146.2)]).body;
-  assert.deepEqual(body.map((b) => b.kind === "para" ? b.text : b.kind), ["Project brief", "Intro", "table", "Beside", "a", "b", "Next", "\ufffc", "Wraps too", "\ufffc", "End"]);
+  assert.deepEqual(body.map((b) => b.kind === "para" ? b.text.replace(/^\ufffc\ufffc/, "") : b.kind), ["Project brief", "Intro", "table", "Beside", "a", "b", "Next", "\ufffc", "Wraps too", "\ufffc", "End"]);
+  assert.deepEqual(body.map((b) => b.kind === "para" ? b.objects?.[0]?.name : "table"), ["_Dz_title", "_Dz_0", "table", "_Dz_2", "_Dz_3_i0", "_Dz_3_i1", "_Dz_4", "_Dz_5", "_Dz_6", "_Dz_7", "_Dz_8"], "every paragraph names its place in the spec");
   const table = body[2] as NativeTable;
   assert.deepEqual(table.props.float, { hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign: "start", dist: [0, 0, 12, 6] });
   assert.deepEqual(table.grid, [194.9]);
   const [picture, caption] = table.rows[0]!.cells[0]!.blocks as NativePara[];
-  assert.deepEqual(picture!.objects, [{ type: "image", media: "image-1.png", w: 194.9, h: 97.45, alt: "Route map" }]);
-  assert.equal(caption!.text, '"Map" #panic()');
-  assert.deepEqual((body[7] as NativePara).objects, [{ type: "image", media: "image-2.png", w: 146.2, h: 73.1, alt: "B", float: { wrap: "square", wrapText: "left", hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign: "end", dist: 12, distTop: 0, distBottom: 6 } }]);
-  assert.equal((body[9] as NativePara).props.align, "right"); assert.equal((body[9] as NativePara).objects![0]!.float, undefined);
+  assert.deepEqual(picture!.objects!.slice(2), [{ type: "image", media: "image-1.png", w: 194.9, h: 97.45, alt: "Route map" }]);
+  assert.equal(caption!.text, '\ufffc\ufffc"Map" #panic()');
+  assert.deepEqual((body[7] as NativePara).objects!.slice(2), [{ type: "image", media: "image-2.png", w: 146.2, h: 73.1, alt: "B", float: { wrap: "square", wrapText: "left", hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign: "end", dist: 12, distTop: 0, distBottom: 6 } }]);
+  assert.equal((body[9] as NativePara).props.align, "right"); assert.equal((body[9] as NativePara).objects![2]!.float, undefined);
 });

@@ -47,13 +47,15 @@ export function makeTypst(d: DocumentSpec, images: string[] = []): string {
     `#show heading.where(level: 2): set text(size: ${size * 1.3}pt, weight: "bold", fill: rgb(${quote(p.primary)}))`,
     `#show heading.where(level: 3): set text(size: ${size * 1.1}pt, weight: "bold", fill: rgb(${quote(p.accent)}))`,
     `#show link: set text(fill: rgb(${quote(p.accent)}))`,
+    marker('"title"'),
     `#block(below: 6pt, text(size: ${size * 2.5}pt, weight: "bold", fill: rgb(${quote(p.primary)}), ${quote(d.title)}))`,
   ];
   if (d.blocks.some((_, i) => wrappedBlocks(d.blocks, i))) lines.splice(1, 0, `#import ${quote(MEANDER)}`);
-  if (d.subtitle) lines.push(`#block(below: 14pt, text(size: ${size * 1.15}pt, fill: rgb(${quote(p.muted)}), ${quote(d.subtitle)}))`);
+  if (d.subtitle) lines.push(marker('"subtitle"'), `#block(below: 14pt, text(size: ${size * 1.15}pt, fill: rgb(${quote(p.muted)}), ${quote(d.subtitle)}))`);
   let image = 0;
   for (let i = 0; i < d.blocks.length; i++) {
     const b = d.blocks[i]!;
+    lines.push(marker(String(i)));
     switch (b.type) {
       case "heading": lines.push(`#heading(level: ${b.level}, ${rich(b.text, d)})`); break;
       case "paragraph": lines.push(b.align === "justify" ? `#block({ set par(justify: true); ${rich(b.text, d)} })` : `#block(${b.align ? `align(${b.align}, ` : ""}${rich(b.text, d)}${b.align ? ")" : ""})`); break;
@@ -104,6 +106,11 @@ export function makeTypst(d: DocumentSpec, images: string[] = []): string {
     }
     lines.push("");
   }
-  lines.push("#context [#metadata(counter(page).final().first()) <doculizer-pages>]");
+  // The page count, and where each block starts (BlockStart in store.ts), which
+  // maps the words of a PDF the user edited back to blocks (edits.ts).
+  lines.push("#context [#metadata((pages: counter(page).final().first(), blocks: query(<doculizer-block>).map(m => { let p = m.location().position(); (m.value, p.page, p.y.pt()) }))) <doculizer-pages>]");
   return lines.join("\n");
 }
+// Invisible and takes no space: the layout is the same with or without it.
+// Blocks wrapped beside an image have none; their image's marker covers them.
+const marker = (value: string) => `#metadata(${value}) <doculizer-block>`;

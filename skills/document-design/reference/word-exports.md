@@ -2,7 +2,7 @@
 
 `export_docx` writes Word files from the existing design without rewriting its content. It has two modes:
 
-- **Editable**, used for every delivery. For a `design_document` design it keeps text, styles, palette, tables, lists, images (wrapped ones float with Word's own text wrapping) and page settings, but not exact line breaks or pagination. Say so when delivering it. A `design_typst` design's editable file keeps the layout instead (below).
+- **Editable**, used for every delivery. For a `design_document` design it keeps text, styles, palette, tables, lists, images (wrapped ones float with Word's own text wrapping) and page settings, but not exact line breaks or pagination. Say so when delivering it. Its paragraphs carry hidden bookmarks naming their place in the design, so edits the user makes in Word map back exactly ([user-edits.md](user-edits.md)). A `design_typst` design's editable file keeps the layout instead (below).
 - **Visual**: closely reproduces the Typst pages as full-page images. Its text can't be edited or searched, links don't work, and it isn't an accessible text document. Make it only when the user asks for a Word copy that looks exactly like the PDF, after explaining those limits, and attach it alongside or instead of the editable file as they ask. If they want exact appearance and editable text in one file, explain that no single file does both and offer both Word modes.
 
 ## Editable Word copies of Typst designs

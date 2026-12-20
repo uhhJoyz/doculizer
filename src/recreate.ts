@@ -36,6 +36,13 @@ export const compareSchema = z.object({
   tolerance_px: z.number().int().min(0).max(6).default(3).describe("How far, in pixels at 144 DPI, a pixel may be from its match"),
 }).strict();
 export type CompareTo = z.infer<typeof compareSchema>;
+// The design a new one follows: revises keeps it as an earlier revision; replaces
+// discards an attempt never saved (a retry), keeping one that was saved.
+const designKey = z.string().regex(/^[a-f0-9]{32}\.[a-f0-9]{64}$/);
+export const revisionShape = {
+  revises: designKey.optional().describe("The document_key of the design this one revises (a requested change, or the user's own edits folded in). The earlier design is kept, and check_user_edits also checks its saved files"),
+  replaces: designKey.optional().describe("The document_key of an earlier attempt this one replaces (a retry after a failed check). The attempt is deleted once this design exists unless its files were saved; this design takes its place in the revision chain. Not with revises"),
+};
 // A raw shape for the MCP tool; typstDesignSchema adds the cross-field checks.
 export const typstDesignShape = {
   title: text.min(1).max(300).describe("Document title, used for saved file names"),
@@ -46,6 +53,7 @@ export const typstDesignShape = {
     path: z.string().min(1).max(1000).describe("Absolute path of a PNG, JPEG or SVG file, such as an image read_source exported"),
   }).strict()).max(MAX_ASSETS).default([]).describe("Images copied next to document.typ"),
   compare_to: compareSchema.optional().describe("Check every page against the source pages it recreates"),
+  ...revisionShape,
 };
 export const typstDesignSchema = z.object(typstDesignShape).strict().superRefine((d, ctx) => {
   const names = d.assets.map((a) => a.name.toLowerCase());

@@ -15,7 +15,22 @@ export interface NativeDocument {
   styles?: Props; numbering?: { abstracts: Props[]; nums: Props[] };
   parts?: Record<string, { kind: string; blocks: NativeBlock[] }>;
   media?: Record<string, string>;
+  customProps?: { name: string; value: string }[];
 }
+// Every paragraph of an editable export starts with a hidden bookmark (Word
+// hides names starting with "_") naming its place in the specification: title,
+// subtitle, a block index, then _i<item> for list items, _r<row>_c<column> for
+// table cells (row 0 the header), _cap, _ttl or _att for a caption, callout title
+// or quote attribution. Bookmarks travel with their text when the user edits the
+// file, so edits.ts maps each edited paragraph to its exact block.
+export const ANCHOR = "_Dz_";
+function anchored(p: NativePara, place: string): NativePara {
+  const name = ANCHOR + place;
+  return { ...p, text: `￼￼${p.text}`, runs: [{ len: 6 }, ...p.runs], objects: [{ type: "bookmarkStart", name }, { type: "bookmarkEnd", name }, ...p.objects ?? []] };
+}
+// A custom document property naming the design and export a Word file came
+// from, so a copy the user saved elsewhere is compared with the right baseline.
+export const DESIGN_PROPERTY = "DoculizerDesign";
 function paragraph(t: RichText, d: DocumentSpec, props: Props = {}, chr: Props = {}): NativePara {
   const palette = resolvePalette(d), ss = spans(t);
   return {
@@ -53,30 +68,30 @@ export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): N
       ...[1, 2, 3].map((level) => style(`Heading${level}`, { bold: true, size: size * [1.65, 1.3, 1.1][level - 1]!, color: level === 3 ? p.accent : p.primary }, { spaceBefore: 14, spaceAfter: 6, keepNext: true, keepLines: true, outlineLevel: level - 1 })),
     ],
   };
-  doc.body.push(paragraph(d.title, d, { style: "Title" }));
-  if (d.subtitle) doc.body.push(paragraph(d.subtitle, d, { style: "Subtitle" }));
+  doc.body.push(anchored(paragraph(d.title, d, { style: "Title" }), "title"));
+  if (d.subtitle) doc.body.push(anchored(paragraph(d.subtitle, d, { style: "Subtitle" }), "subtitle"));
   doc.numbering = { abstracts: [], nums: [] };
   doc.media = {};
   let listId = 0, image = 0;
   const border = (color: string, width: number) => ({ style: "single", width, color });
   for (const [i, b] of d.blocks.entries()) {
     switch (b.type) {
-      case "heading": doc.body.push(paragraph(b.text, d, { style: `Heading${b.level}` })); break;
-      case "paragraph": doc.body.push(paragraph(b.text, d, { align: b.align ?? "left" })); break;
+      case "heading": doc.body.push(anchored(paragraph(b.text, d, { style: `Heading${b.level}` }), `${i}`)); break;
+      case "paragraph": doc.body.push(anchored(paragraph(b.text, d, { align: b.align ?? "left" }), `${i}`)); break;
       case "list": {
         const id = ++listId;
         doc.numbering.abstracts.push({ id, levels: [{ start: 1, format: b.ordered ? "decimal" : "bullet", text: b.ordered ? "%1." : "•", align: "left", indent: 18, hanging: 12, suffix: "tab", chr: { font: d.typography.font } }] });
         doc.numbering.nums.push({ id, abstractId: id, startOverrides: [] });
-        doc.body.push(...b.items.map((t) => paragraph(t, d, { numbering: { num: id, level: 0 }, spaceAfter: 4 })));
+        doc.body.push(...b.items.map((t, k) => anchored(paragraph(t, d, { numbering: { num: id, level: 0 }, spaceAfter: 4 }), `${i}_i${k}`)));
         break;
       }
       case "table": {
         const ratios = b.widths ?? b.headers.map(() => 1), sum = ratios.reduce((a, v) => a + v, 0);
         const width = dimensions(d).w - 2 * d.page.margin_pt, grid = ratios.map((v) => width * v / sum);
         const borders = Object.fromEntries(["top", "bottom", "left", "right", "between", "inside_v"].map((key) => [key, border(p.border, 0.5)]));
-        doc.body.push({ kind: "table", grid, props: { width, fixed: true, borders, cellMargins: [7, 7, 7, 7] }, rows: [b.headers, ...b.rows].map((row, i) => ({
-          props: { header: i === 0, cantSplit: true },
-          cells: row.map((t, col) => ({ props: { width: grid[col], span: 1, shading: i === 0 ? p.primary : i % 2 === 0 ? p.surface : p.background }, blocks: [paragraph(t, d, { spaceAfter: 0 }, i === 0 ? { bold: true, color: tableHeaderText(p.primary) } : {})] })),
+        doc.body.push({ kind: "table", grid, props: { width, fixed: true, borders, cellMargins: [7, 7, 7, 7] }, rows: [b.headers, ...b.rows].map((row, r) => ({
+          props: { header: r === 0, cantSplit: true },
+          cells: row.map((t, col) => ({ props: { width: grid[col], span: 1, shading: r === 0 ? p.primary : r % 2 === 0 ? p.surface : p.background }, blocks: [anchored(paragraph(t, d, { spaceAfter: 0 }, r === 0 ? { bold: true, color: tableHeaderText(p.primary) } : {}), `${i}_r${r}_c${col}`)] })),
         })) });
         // Word requires a paragraph after a table.
         doc.body.push(paragraph("", d, { spaceAfter: 6, lineSpacing: { rule: "exactly", value: 1 } }));
@@ -84,18 +99,18 @@ export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): N
       }
       case "callout": {
         const blocks: NativeBlock[] = [];
-        if (b.title) blocks.push(paragraph(b.title, d, { spaceAfter: 5, keepNext: true }, { bold: true, color: p.primary }));
-        blocks.push(paragraph(b.text, d, { spaceAfter: 0 }));
+        if (b.title) blocks.push(anchored(paragraph(b.title, d, { spaceAfter: 5, keepNext: true }, { bold: true, color: p.primary }), `${i}_ttl`));
+        blocks.push(anchored(paragraph(b.text, d, { spaceAfter: 0 }), `${i}`));
         doc.body.push({ kind: "table", grid: [dimensions(d).w - 2 * d.page.margin_pt], props: { widthPct: 100, fixed: true, cellMargins: [10, 10, 10, 10] }, rows: [{ props: { cantSplit: true }, cells: [{ props: { span: 1, shading: p.surface, borders: { left: border(p.accent, 3) } }, blocks }] }] });
         doc.body.push(paragraph("", d, { spaceAfter: 6, lineSpacing: { rule: "exactly", value: 1 } }));
         break;
       }
       case "quote":
-        doc.body.push(paragraph(b.text, d, { indentLeft: 12, borders: { left: border(p.accent, 2) } }, { italic: true }));
-        if (b.attribution) doc.body.push(paragraph(`— ${b.attribution}`, d, { indentLeft: 12 }, { color: p.muted }));
+        doc.body.push(anchored(paragraph(b.text, d, { indentLeft: 12, borders: { left: border(p.accent, 2) } }, { italic: true }), `${i}`));
+        if (b.attribution) doc.body.push(anchored(paragraph(`— ${b.attribution}`, d, { indentLeft: 12 }, { color: p.muted }), `${i}_att`));
         break;
-      case "divider": doc.body.push(paragraph("", d, { borders: { bottom: border(p.border, 0.6) }, lineSpacing: { rule: "exactly", value: 1 } })); break;
-      case "page_break": doc.body.push(paragraph("\f", d, { spaceAfter: 0 })); break;
+      case "divider": doc.body.push(anchored(paragraph("", d, { borders: { bottom: border(p.border, 0.6) }, lineSpacing: { rule: "exactly", value: 1 } }), `${i}`)); break;
+      case "page_break": doc.body.push(anchored(paragraph("\f", d, { spaceAfter: 0 }), `${i}`)); break;
       case "image": {
         const raster = images[image++];
         if (!raster) throw new Error("Missing raster for an image block");
@@ -108,17 +123,17 @@ export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): N
           const left = b.wrap === "left", hAlign = left ? "start" : "end";
           if (b.caption) doc.body.push({ kind: "table", grid: [raster.w], props: { width: raster.w, fixed: true, cellMargins: [0, 0, 0, 0], float: { hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign, dist: left ? [0, 0, WRAP_GAP, 6] : [WRAP_GAP, 0, 0, 6] } },
             rows: [{ props: { cantSplit: true }, cells: [{ props: { width: raster.w, span: 1 }, blocks: [
-              { kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", spaceAfter: 4, lineSpacing: { rule: "multiple", value: 1 } }, objects: [picture] },
-              paragraph(b.caption, d, { spaceAfter: 0 }, { size: size * 0.85, color: p.muted }),
+              anchored({ kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", spaceAfter: 4, lineSpacing: { rule: "multiple", value: 1 } }, objects: [picture] }, `${i}`),
+              anchored(paragraph(b.caption, d, { spaceAfter: 0 }, { size: size * 0.85, color: p.muted }), `${i}_cap`),
             ] }] }] });
           // Otherwise a picture with square wrap, anchored to an empty one-point paragraph.
-          else doc.body.push({ kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", spaceAfter: 0, lineSpacing: { rule: "exactly", value: 1 } },
-            objects: [{ ...picture, float: { wrap: "square", wrapText: left ? "right" : "left", hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign, dist: WRAP_GAP, distTop: 0, distBottom: 6 } }] });
+          else doc.body.push(anchored({ kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", spaceAfter: 0, lineSpacing: { rule: "exactly", value: 1 } },
+            objects: [{ ...picture, float: { wrap: "square", wrapText: left ? "right" : "left", hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign, dist: WRAP_GAP, distTop: 0, distBottom: 6 } }] }, `${i}`));
           break;
         }
         const align = b.wrap === "left" || b.wrap === "right" ? b.wrap : b.align;
-        doc.body.push({ kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", align, spaceAfter: b.caption ? 4 : 8, keepNext: !!b.caption }, objects: [picture] });
-        if (b.caption) doc.body.push(paragraph(b.caption, d, { align }, { size: size * 0.85, color: p.muted }));
+        doc.body.push(anchored({ kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", align, spaceAfter: b.caption ? 4 : 8, keepNext: !!b.caption }, objects: [picture] }, `${i}`));
+        if (b.caption) doc.body.push(anchored(paragraph(b.caption, d, { align }, { size: size * 0.85, color: p.muted }), `${i}_cap`));
         break;
       }
     }

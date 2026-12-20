@@ -3,7 +3,8 @@
 // a password the tests never know.
 import { randomBytes } from "node:crypto";
 
-export interface FixturePage { width: number; height: number; content: string; rotate?: number; links?: { rect: number[]; url: string }[]; image?: boolean }
+// notes: annotations a reader adds (Text notes, Highlight, Ink...), as raw dictionary entries.
+export interface FixturePage { width: number; height: number; content: string; rotate?: number; links?: { rect: number[]; url: string }[]; image?: boolean; notes?: string[] }
 export function makePdf({ pages, info = {}, password = false }: { pages: FixturePage[]; info?: Record<string, string>; password?: boolean }): Buffer {
   const objects: string[] = [];
   const add = (body: string) => objects.push(body);
@@ -15,7 +16,8 @@ export function makePdf({ pages, info = {}, password = false }: { pages: Fixture
   const image = add(stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8", "\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\xff"));
   const kids = pages.map((page) => {
     const content = add(stream("", page.content + (page.image ? "\nq 40 0 0 20 300 100 cm /Im1 Do Q" : "")));
-    const annots = (page.links ?? []).map((link) => add(`<< /Type /Annot /Subtype /Link /Rect [${link.rect.join(" ")}] /Border [0 0 0] /A << /S /URI /URI ${string(link.url)} >> >>`));
+    const annots = [...(page.links ?? []).map((link) => add(`<< /Type /Annot /Subtype /Link /Rect [${link.rect.join(" ")}] /Border [0 0 0] /A << /S /URI /URI ${string(link.url)} >> >>`)),
+      ...(page.notes ?? []).map((note) => add(`<< /Type /Annot ${note} >>`))];
     return add(`<< /Type /Page /Parent ${pagesRef} 0 R /MediaBox [0 0 ${page.width} ${page.height}]${page.rotate ? ` /Rotate ${page.rotate}` : ""} /Contents ${content} 0 R /Resources << /Font << /F1 ${regular} 0 R /F2 ${bold} 0 R >> /XObject << /Im1 ${image} 0 R >> >>${annots.length ? ` /Annots [${annots.map((a) => `${a} 0 R`).join(" ")}]` : ""} >>`);
   });
   objects[pagesRef - 1] = `<< /Type /Pages /Count ${kids.length} /Kids [${kids.map((k) => `${k} 0 R`).join(" ")}] >>`;

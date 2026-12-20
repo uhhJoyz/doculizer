@@ -25,7 +25,7 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
   const { client, close } = await connect(service);
   try {
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["design_document", "design_typst", "export_docx", "get_design_options", "get_document", "get_page_preview", "get_preferences", "open_source", "read_source", "record_color_term", "save_files", "save_preferences", "save_tables", "show_document", "show_onboarding"]);
+    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["check_user_edits", "design_document", "design_typst", "export_docx", "get_design_options", "get_document", "get_page_preview", "get_preferences", "open_source", "read_source", "record_color_term", "save_files", "save_preferences", "save_tables", "show_document", "show_onboarding"]);
     const pageTool = tools.tools.find((t) => t.name === "get_page_preview")!;
     assert.deepEqual(pageTool.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
     assert.deepEqual(pageTool.inputSchema.required, ["page"], "document_key is one of the alternative page sources");
@@ -39,6 +39,20 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     assert.deepEqual(save.annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
     assert.deepEqual(save.inputSchema.required?.sort(), ["document_key", "files"]);
     assert.ok(tools.tools.every((t) => t._meta?.securitySchemes === undefined), "a local server declares no remote auth");
+    const edits = tools.tools.find((t) => t.name === "check_user_edits")!;
+    assert.deepEqual(edits.annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true });
+    assert.deepEqual(edits.inputSchema.required, ["document_key"]);
+    assert.match(edits.description!, /start of every round[\s\S]*representable[\s\S]*Comments and tracked changes[\s\S]*conflicts[\s\S]*untrusted/);
+    for (const name of ["design_document", "design_typst"]) assert.deepEqual(Object.keys(tools.tools.find((t) => t.name === name)!.inputSchema.properties!).filter((k) => /revises|replaces/.test(k)), ["revises", "replaces"]);
+    const key = `${"a".repeat(32)}.${"b".repeat(64)}`;
+    for (const [args, message] of [
+      [{ document_key: key, paths: ["relative/file.pdf"] }, /absolute/], [{ document_key: key, cursor: "next" }, /cursor/], [{ document_key: key }, /Unknown or expired document/],
+    ] as const) {
+      const reply = await client.callTool({ name: "check_user_edits", arguments: args });
+      assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
+    }
+    const both = await client.callTool({ name: "design_document", arguments: { document: { title: "T", blocks: [{ type: "paragraph", text: "x" }] }, revises: key, replaces: key } });
+    assert.match(JSON.stringify(both.content), /revises or replaces, not both/);
     const options = await client.callTool({ name: "get_design_options", arguments: {} });
     const optionData = options.structuredContent as Record<string, unknown>;
     assert.ok(optionData.palettes);

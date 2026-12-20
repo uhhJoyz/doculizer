@@ -11,6 +11,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { sample, testConfig } from "./helpers.js";
 import { defaultPalette } from "../src/preference-defaults.js";
 import { PREAMBLE, pageCall, pageFunction, rotatedCall, type ReadPage, type ReadWord } from "./recreation.js";
+import { formatText, replaceText } from "./native-edit.js";
 
 const enabled = process.env.DOCULIZER_INTEGRATION === "1";
 // The text of a DOCX's runs in document order, text boxes included (WordCraft's text export leaves those out).
@@ -113,6 +114,13 @@ test("the stdio server creates a real design, exports it and saves the DOCX to t
     const path = (saved.structuredContent as { saved: { path: string }[] }).saved[0]!.path;
     assert.equal(path, join(cfg.outputDir, "Stdio transport proof (visual).docx"));
     assert.ok(unzipSync(await readFile(path))["word/document.xml"]);
+    // The saved file is in the edit ledger; text the user types onto a visual copy is found on its page.
+    const check = async () => (await client.callTool({ name: "check_user_edits", arguments: { document_key: design.document_key } })).structuredContent as Record<string, any>;
+    assert.deepEqual((await check()).files.map((f: Record<string, unknown>) => [f.file, f.status]), [["docx_visual", "unchanged"]]);
+    await run(cfg.wordcraft, ["run", "--file", path, "--cmd", "caret.docEnd", "--cmd", 'text.insert={"text":"Typed by the user"}', "--save", path], cfg.dataDir);
+    const [typed] = (await check()).files;
+    assert.equal(typed.status, "modified");
+    assert.ok(typed.changes.some((c: Record<string, any>) => c.type === "inserted" && c.after === "Typed by the user" && c.where.page >= 1), JSON.stringify(typed.changes));
   } finally { await client.close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 
@@ -413,7 +421,7 @@ test("recreations in Typst pass the source comparison; rotate, merge, reorder, c
     for (const word of ["Quarterly fixture", "Paper", "colored", "Tilted note", "Quarterly notes"]) assert.ok(wordText(copyXml).includes(word), word);
     const zoom = await service.pagePreview(service.designPages(merged.record), 2, { x: 100, y: 100, width: 200, height: 100 }, 2);
     assert.deepEqual([pngSize(zoom.png).width, pngSize(zoom.png).height], [400, 200]);
-    const files = await service.saveFiles(key, ["pdf", "typst", "docx_visual"]);
+    const { saved: files } = await service.saveFiles(key, ["pdf", "typst", "docx_visual"]);
     assert.equal(await readFile(files[1]!.path, "utf8"), typst + pageCall("fixture1", ...a4) + pageCall("fixture2", ...landscape) + pageCall("notes1", ...notesSize));
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -446,4 +454,116 @@ test("a Typst design's editable Word copy matches every page: columns, justified
     assert.match(xml, /<a:prstDash val="dash"\/>/, "the dashed outline stays dashed");
     for (const word of ["Annual report", "Introduction", "Left column", "Closing title", "Paper"]) assert.ok(wordText(xml).includes(word), word);
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("user edits: Word and PDF edits map to exact blocks; proposals apart; copies, conflicts, revisions, replaced attempts and restored expired designs", { skip: !enabled, timeout: 300000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
+  await service.init();
+  try {
+    const spec = { title: "Edit probe", header: "Head text", blocks: [
+      { type: "heading", level: 1, text: "Introduction" },
+      { type: "paragraph", text: [{ text: "The quick brown fox jumps over the lazy dog. " }, { text: "Second span", italic: true }] },
+      { type: "list", items: ["first item", "second item", "third item"] },
+      { type: "table", headers: ["Item", "Cost"], rows: [["Paper", "4"], ["Ink", "9"]] },
+      { type: "paragraph", text: "Closing paragraph." },
+    ] };
+    const first = await service.design(spec), key = first.documentKey;
+    assert.deepEqual(first.record.positions!.map(([id, page]) => [id, page]), [["title", 1], [0, 1], [1, 1], [2, 1], [3, 1], [4, 1]], "Typst records where each block starts");
+    const check = async (documentKey: string, paths?: string[]) => await service.checkUserEdits(documentKey, paths) as Record<string, any>;
+    assert.equal((await check(key)).checked, 0, "nothing delivered yet");
+    await service.export(key, "editable");
+    const { saved } = await service.saveFiles(key, ["pdf", "docx_editable"]);
+    const pdf = saved.find((s) => s.file === "pdf")!.path, docx = saved.find((s) => s.file === "docx_editable")!.path;
+    assert.deepEqual((await check(key)).files.map((f: Record<string, unknown>) => f.status), ["unchanged", "unchanged"]);
+
+    // The user's own edits in Word: a word changed, a word bolded, a paragraph added, a table cell edited, a list item deleted.
+    await run(cfg.wordcraft, ["run", "--file", docx, "--cmd", 'select.text={"text":"quick"}', "--cmd", 'text.insert={"text":"slow"}',
+      "--cmd", 'select.text={"text":"lazy"}', "--cmd", 'format.bold={"value":true}',
+      "--cmd", 'select.text={"text":"Closing paragraph."}', "--cmd", "caret.end", "--cmd", "text.newParagraph", "--cmd", 'text.insert={"text":"A brand new paragraph."}',
+      "--cmd", 'select.text={"text":"Paper"}', "--cmd", 'text.insert={"text":"Card"}',
+      "--cmd", 'select.text={"text":"second item"}', "--cmd", "select.paragraph", "--cmd", "text.delete", "--save", docx], dir);
+    const edited = await check(key), word = edited.files.find((f: Record<string, unknown>) => f.file === "docx_editable");
+    assert.equal(word.status, "modified");
+    const summary = (changes: Record<string, any>[]) => changes.map((c) => [c.type, c.what, c.where, c.before ?? null, c.after ?? null]);
+    assert.deepEqual(summary(word.changes), [
+      ["changed", "text", { block: 1, span: 0 }, "The quick brown fox jumps over the lazy dog. Second span", "The slow brown fox jumps over the lazy dog. Second span"],
+      ["changed", "formatting", { block: 1, span: 0 }, "lazy", null],
+      ["deleted", "text", { block: 2, item: 1 }, "second item", null],
+      ["changed", "cell", { block: 3, row: 1, column: 0 }, "Paper", "Card"],
+      ["inserted", "text", { after: { block: 4 } }, null, "A brand new paragraph."],
+    ], JSON.stringify(word.changes));
+    assert.deepEqual(word.changes[1].detail.after, [{ text: "lazy", bold: true }]);
+    assert.ok(word.changes.every((c: Record<string, unknown>) => c.representable));
+
+    // A copy elsewhere, with a reviewer's tracked change and comment: identified by the design property, proposals listed apart.
+    const copy = join(dir, "Reviewed copy.docx");
+    await run(cfg.wordcraft, ["run", "--file", docx, "--author", "Reviewer", "--cmd", 'review.trackChanges={"value":true}', "--cmd", 'select.text={"text":"Ink"}', "--cmd", 'text.insert={"text":"Toner"}',
+      "--cmd", 'review.trackChanges={"value":false}', "--cmd", 'select.text={"text":"Closing"}', "--cmd", 'review.newComment={"text":"Shorter, please."}', "--save", copy], dir);
+    const reviewed = (await check(key, [copy])).files.find((f: Record<string, unknown>) => f.path === copy);
+    assert.deepEqual([reviewed.origin, reviewed.file, reviewed.revision, reviewed.changes.length], ["given", "docx_editable", 1, 5], "the copy carries the same edits");
+    assert.deepEqual(reviewed.tracked_changes.map((t: Record<string, any>) => [t.where, t.if_accepted, t.changes.map((c: Record<string, string>) => [c.type, c.text, c.author])]), [[{ block: 3, row: 2, column: 0 }, "Toner", [["insert", "Toner", "Reviewer"], ["delete", "Ink", "Reviewer"]]]]);
+    assert.deepEqual(reviewed.comments.map((c: Record<string, unknown>) => [c.text, c.on, c.where, c.author]), [["Shorter, please.", "Closing", { block: 4 }, "Reviewer"]]);
+
+    // The PDF edited differently (a word changed to another word): placed by the recorded block starts, and a conflict.
+    const other = await service.design({ ...spec, blocks: spec.blocks.map((b, i) => i === 1 ? { ...b, text: [{ text: "The speedy brown fox jumps over the lazy dog. " }, { text: "Second span", italic: true }] } : b) });
+    await writeFile(pdf, await readFile(join(service.store.dir(other.record.id), "document.pdf")));
+    const both = await check(key), pdfFile = both.files.find((f: Record<string, unknown>) => f.file === "pdf");
+    assert.deepEqual(summary(pdfFile.changes), [["changed", "text", { block: 1, span: 0, page: 1 }, "quick", "speedy"]]);
+    assert.deepEqual(both.conflicts.map((c: Record<string, any>) => [c.where, c.files.map((f: Record<string, any>) => f.edits[0])]), [[{ block: 1 }, [{ before: "quick", after: "speedy" }, { before: "quick", after: "slow" }]], [{ block: 2 }, [undefined, { before: "second item", after: "" }]], [{ block: 3 }, [undefined, { before: "Paper", after: "Card" }]], [{ block: 4 }, [undefined, { before: "", after: "A brand new paragraph." }]]]);
+
+    // A revision folds the edits in; earlier revisions' files are still checked from the new key.
+    const revised = await service.design({ ...spec, blocks: [...spec.blocks, { type: "paragraph", text: "A brand new paragraph." }] }, { revises: key });
+    assert.deepEqual([revised.record.ancestors, service.view(revised.record, revised.documentKey).revision], [[first.record.id], 2]);
+    const fromRevision = await check(revised.documentKey);
+    assert.deepEqual(fromRevision.files.map((f: Record<string, unknown>) => [f.file, f.revision, f.status]), [["pdf", 1, "modified"], ["docx_editable", 1, "modified"]]);
+    assert.match((await check(key)).superseded, /later revision/);
+    // A failed attempt replaced by a retry is discarded; a saved one is kept.
+    const attempt = await service.design({ ...spec, title: "Attempt" }, { revises: revised.documentKey });
+    const retry = await service.design({ ...spec, title: "Retry" }, { replaces: attempt.documentKey });
+    assert.deepEqual([retry.replaced, retry.record.ancestors], ["discarded", [revised.record.id, first.record.id]]);
+    await assert.rejects(service.store.authorize(attempt.documentKey), /Unknown or expired/);
+    const kept = await service.design({ ...spec, title: "Kept" }, { replaces: key });
+    assert.match(kept.replaced!, /^kept/); assert.ok((await service.store.authorize(key)).pages);
+    await assert.rejects(service.design(spec, { revises: key, replaces: key }), /not both/);
+
+    // The first design expires: its key restores it from the ledger, edits are still found, and every tool works on it again.
+    const record = await service.store.authorize(key);
+    record.expiresAt = Date.now() - 1; await service.store.save(record); await service.store.cleanup();
+    await assert.rejects(service.store.authorize(key), /Unknown or expired/);
+    await rm(pdf);
+    const restored = await check(key);
+    assert.match(restored.restored, /restored from the edit ledger/);
+    assert.deepEqual(restored.files.map((f: Record<string, unknown>) => [f.file, f.status]), [["pdf", "missing"], ["docx_editable", "modified"]]);
+    const back = await service.authorize(key);
+    assert.deepEqual([back.pages, back.exports.editable?.file, (await service.pageImage(back, 1)).length > 1000], [1, "document-editable.docx", true]);
+    assert.equal((await service.export(key, "editable")).info.bookmarks, true, "the saved export came back with it");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("user edits to a Typst design: its Word copy's text boxes, its PDF and its saved Typst map to the Typst lines", { skip: !enabled, timeout: 240000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
+  await service.init();
+  try {
+    const words = [["Quarterly", 72, 90, 18, true], ["report", 165, 90, 18, true], ["Revenue", 72, 130, 11, false], ["grew", 120, 130, 11, false], ["strongly", 148, 130, 11, false], ["Costs", 72, 400, 11, false], ["fell", 105, 400, 11, false]]
+      .map(([text, x, baseline, size, bold]) => ({ text: text as string, x: x as number, baseline: baseline as number, size: size as number, font: "NotoSans", bold: bold as boolean, color: "#000000" }));
+    const page = (w: typeof words) => PREAMBLE + pageFunction("p1", { page: 1, width_pt: 595.28, height_pt: 841.89, words: w, vectors: [{ kind: "rect", x: 72, y: 200, width: 100, height: 20, fill: "#087e8b", stroke: null }] }, () => "") + pageCall("p1", 595.28, 841.89);
+    const { record, documentKey } = await service.designTypst({ title: "Typst probe", typst: page(words) });
+    await service.export(documentKey, "editable");
+    const { saved } = await service.saveFiles(documentKey, ["pdf", "docx_editable", "typst"]);
+    const [pdf, docx, typ] = ["pdf", "docx_editable", "typst"].map((f) => saved.find((s) => s.file === f)!.path) as [string, string, string];
+    // Word's own commands can't reach text boxes: edit the copy through WordCraft's JSON.
+    await run(cfg.wordcraft, ["convert", docx, join(dir, "copy.json")], dir);
+    const json = JSON.parse(await readFile(join(dir, "copy.json"), "utf8"));
+    replaceText(json, "strongly", "slowly"); formatText(json, "Costs", { italic: true });
+    await writeFile(join(dir, "copy.json"), JSON.stringify(json));
+    await run(cfg.wordcraft, ["convert", join(dir, "copy.json"), docx], dir);
+    await writeFile(typ, (await readFile(typ, "utf8")).replace('"fell"', '"rose"'));
+    const changedPdf = await service.designTypst({ title: "Edited PDF", typst: page(words.map((w) => w.text === "grew" ? { ...w, text: "rose" } : w)) });
+    await writeFile(pdf, await readFile(join(service.store.dir(changedPdf.record.id), "document.pdf")));
+    const result = await service.checkUserEdits(documentKey) as Record<string, any>, of = (file: string) => result.files.find((f: Record<string, unknown>) => f.file === file).changes as Record<string, any>[];
+    const source = (await service.typstSource(record)).typst, lineOf = (word: string) => source.split("\n").findIndex((l) => l.includes(`"${word}"`)) + 1;
+    assert.deepEqual(of("docx_editable").map((c) => [c.what, c.where.page, c.where.typst.map((t: { line: number }) => t.line)]), [["text", 1, [lineOf("strongly")]], ["formatting", 1, [lineOf("Costs")]]]);
+    assert.deepEqual(of("pdf").map((c) => [c.before, c.after, c.where.typst.map((t: { line: number }) => t.line)]), [["grew", "rose", [lineOf("grew")]]]);
+    assert.deepEqual(of("typst").map((c) => [c.where.line, c.after.includes('"rose"')]), [[lineOf("fell"), true]]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
