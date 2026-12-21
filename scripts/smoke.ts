@@ -169,13 +169,14 @@ try {
   step("design_typst: recreated a Typst PDF page for page and turned a page, both passing the comparison; a wrong word failed; sandbox refused /etc/passwd and package downloads; visual Word export of a portrait and landscape recreation");
   // The recreation's editable Word copy: placed text boxes and a Word table, each
   // page checked. WordCraft sees only installed fonts, so without Noto Sans
-  // installed the pages are reported as differing instead.
+  // installed the pages are reported as differing instead, laid out line by line
+  // (text boxes, no Word table).
   const copy = (await call(docs, "export_docx", { document_key: recreated.structuredContent.document_key, mode: "editable" })).structuredContent.export;
   const fontsInstalled = !copy.warnings.some((w: string) => /Not installed on this computer/.test(w));
   check(copy.pages.length === 2 && (!fontsInstalled || copy.pages.every((p: { pass: boolean }) => p.pass)), `editable copy: ${JSON.stringify(copy)}`);
   const copyFile = (await call(docs, "save_files", { document_key: recreated.structuredContent.document_key, files: ["docx_editable"] })).structuredContent.saved[0].path as string;
   const copyXml = strFromU8(unzipSync(await readFile(copyFile))["word/document.xml"]!);
-  check(/<wp:positionH relativeFrom="page">/.test(copyXml) && copyXml.includes("<wps:txbx>") && copyXml.includes("<w:tblpPr ") && copyXml.includes("Recreation") && copyXml.includes("Matched"), "the editable copy should place text boxes and a table on the page");
+  check(/<wp:positionH relativeFrom="page">/.test(copyXml) && copyXml.includes("<wps:txbx>") && (!fontsInstalled || copyXml.includes("<w:tblpPr ")) && copyXml.includes("Recreation") && copyXml.includes("Matched"), `the editable copy should place text boxes${fontsInstalled ? " and a table" : ""} on the page`);
   step(`editable Word copy of the recreation: ${copy.verification}${fontsInstalled ? "" : " (fonts not installed here)"}`);
   // Forms: a fillable form filled through its fields (pdf-lib and fontkit bundled,
   // Noto Sans from the package), then a form without fields written on.

@@ -2,7 +2,7 @@
 // images, annotations and tables. Every position is in PDF points on the page as
 // displayed (its /Rotate and crop box applied), origin top left, y down; that is
 // the page preview's pixel grid divided by dpi / 72.
-import { join, sep } from "node:path";
+import { join } from "node:path";
 import { PNG } from "pngjs";
 import type * as PdfJs from "pdfjs-dist/legacy/build/pdf.mjs";
 import { ToolError } from "./process.js";
@@ -27,7 +27,9 @@ export class PasswordRequired extends ToolError {}
 export const NEEDS_PASSWORD = "This file is protected by a password needed to open it. Ask the user for the password, then call open_source again with it as the file's password. Never guess or try passwords.";
 export async function loadPdf(data: Uint8Array, dataDir: string): Promise<Pdf> {
   const { getDocument } = await pdfjs();
-  const dir = (name: string) => join(dataDir, name) + sep;
+  // pdf.js refuses these folders unless they end in "/" (even on Windows, where
+  // Node's file system reads "C:\...\cmaps/name.bcmap" all the same).
+  const dir = (name: string) => `${join(dataDir, name)}/`;
   // No scripting or XFA; fonts, CMaps and decoders come from local files only.
   const task = getDocument({
     data, cMapUrl: dir("cmaps"), standardFontDataUrl: dir("standard_fonts"), wasmUrl: dir("wasm"), iccUrl: dir("iccs"),
