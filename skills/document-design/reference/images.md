@@ -48,6 +48,7 @@ Look for each of these. Read every piece of lettering word by word, twice: with 
 - Text in the art is spelled correctly and fully visible: `add_text` returns `overflow: true` when lines don't fit their frame, and `check_lettering` reads back exactly the words you wrote.
 - Bodies and objects have the right parts, count and arrangement (fingers, limbs, wheels, legs of a chair), and items are held or attached plausibly.
 - Layers are in the right order: socks under trousers and shoes, a shirt under its jacket, a label on the front of its bottle and not cut off by the bottle's edge; whatever is in front hides what is behind it.
+- Overlapping elements don't clash. Check every place where shapes, lettering, symbols, outlines or shadows overlap, in the zoomed view. An overlap must never obscure the image's symbol (the icon, mark or shape it is recognized by, such as the cross on a first-aid kit or the arrows of a recycling sign): an image with its symbol covered never reaches the final document. Move whatever overlaps important information (lettering, a label, a number, a face, a data point) or feels off (colors or outlines that clash where they meet, edges that nearly touch, a shape half-covering another for no reason) until every overlap looks intentional or is gone.
 - Nothing is cut off by the artboard edge unless that's the intent.
 
 ### 4. Answer the four questions
@@ -56,7 +57,7 @@ Answer each explicitly, for each image:
 1. Is the image directly related to the text next to it? It must be **yes**.
 2. Does it have appropriate proportions, overall and between its parts? It must be **yes**.
 3. Could it be mistaken for something else? It must be **no**.
-4. Does it layer its items properly? It must be **yes**.
+4. Does it layer its items properly, with no overlap that obscures its symbol, hides information or clashes? It must be **yes**.
 
 An answer you are not certain of counts as a failure: fix the image and repeat steps 2 to 4. Never deliver an image that fails. If you can't fix it (for example a user's photo, or a style built-in generation keeps getting wrong), tell the user exactly what's wrong and offer a choice.
 

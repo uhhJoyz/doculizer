@@ -45,7 +45,7 @@ Saved preferences are stored on this computer and persist across conversations a
 ## Reference files
 
 - [reference/user-edits.md](reference/user-edits.md): read at the start of every round about an existing document, or when the user mentions or attaches an edited copy: checking for their edits, reading each change and where it belongs, applying them faithfully, proposals and conflicts, and what to tell them.
-- [reference/images.md](reference/images.md): read before adding any image, and follow its protocol for every image: plan style and aspect ratio, draw, view zoomed, check composition and lettering, answer its four questions, place it beside its text (wrapped by default, sized to its text), fix what `image_layout` reports, and check the placed page.
+- [reference/images.md](reference/images.md): read before adding any image, and follow its protocol for every image: plan style and aspect ratio, draw, view zoomed, check composition, overlaps and lettering, answer its four questions, place it beside its text (wrapped by default, sized to its text), fix what `image_layout` reports, and check the placed page.
 - [reference/color-vocabulary.md](reference/color-vocabulary.md): read whenever the request uses color words (bright, muted, pastel, warm…) or the user corrects colors you chose.
 - [reference/word-exports.md](reference/word-exports.md): read before delivering a Word file, including the editable copy of a `design_typst` design, or when the user asks for one that looks exactly like the PDF.
 - [reference/source-documents.md](reference/source-documents.md): read whenever the user gives you files (PDF, Word, OpenDocument, RTF, HTML, Markdown, LaTeX, text) to read, summarize, extract text, tables, images or metadata from, or build a new design on.
