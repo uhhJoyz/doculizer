@@ -4,12 +4,14 @@
 // around it, then open the saved PDF and Word files as source files and read them back,
 // check them for the user's edits (then edit the Word file and find the edit), and
 // recreate a Typst-made PDF page for page with design_typst, checked against it, and
-// export that recreation as an editable Word copy, checked page by page.
+// export that recreation as an editable Word copy, checked page by page, then
+// fill a fillable PDF form (Unicode text in the bundled Noto Sans) and write
+// entries onto a form without fields, checked first.
 // Uses temporary data and output folders; the user's own files are untouched.
 //
 //   <plugin>/runtime/node build/smoke.mjs <plugin>
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { strFromU8, unzipSync } from "fflate";
@@ -17,6 +19,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import proposal from "../examples/proposal.json" with { type: "json" };
 import { PREAMBLE, pageCall, pageFunction, rotatedCall, type ReadPage } from "../test/recreation.js";
+import { fillableForm, flatFormTypst } from "../test/form-fixture.js";
 
 const plugin = resolve(process.argv[2] ?? ".");
 const servers = (JSON.parse(await readFile(join(plugin, ".mcp.json"), "utf8")) as { mcpServers: Record<string, { command: string; args: string[]; cwd: string }> }).mcpServers;
@@ -45,9 +48,9 @@ try {
   await Promise.all([doculizer.ready, vectorcraft.ready]);
   const docs = doculizer.client, art = vectorcraft.client;
   const tools = (await docs.listTools()).tools.map((t) => t.name).sort(), artTools = (await art.listTools()).tools.map((t) => t.name);
-  check(tools.length === 16 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables", "design_typst", "check_user_edits"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
+  check(tools.length === 19 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables", "design_typst", "check_user_edits", "fill_form", "check_form_boxes", "annotate_form"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
   for (const dir of ["standard_fonts", "cmaps", "wasm", "iccs"]) check((await stat(join(plugin, "pdfjs", dir))).isDirectory(), `pdf.js data ${dir} missing`);
-  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md", "user-edits.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
+  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md", "user-edits.md", "forms.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
   check(["draw_shape", "export", "render_preview"].every((t) => artTools.includes(t)), `VectorCraft tools missing: ${artTools}`);
   step(`connected; ${tools.length} Doculizer tools, ${artTools.length} VectorCraft tools`);
   check((await call(docs, "get_preferences")).structuredContent.status === "not_configured", "fresh data dir should be unconfigured");
@@ -169,6 +172,41 @@ try {
   const copyXml = strFromU8(unzipSync(await readFile(copyFile))["word/document.xml"]!);
   check(/<wp:positionH relativeFrom="page">/.test(copyXml) && copyXml.includes("<wps:txbx>") && copyXml.includes("<w:tblpPr ") && copyXml.includes("Recreation") && copyXml.includes("Matched"), "the editable copy should place text boxes and a table on the page");
   step(`editable Word copy of the recreation: ${copy.verification}${fontsInstalled ? "" : " (fonts not installed here)"}`);
+  // Forms: a fillable form filled through its fields (pdf-lib and fontkit bundled,
+  // Noto Sans from the package), then a form without fields written on.
+  const formPath = join(temp, "application.pdf");
+  await writeFile(formPath, await fillableForm());
+  const form = (await call(docs, "open_source", { files: [{ path: formPath }] })).structuredContent.sources[0];
+  check(form.fillable_fields === 7, `fillable_fields: ${JSON.stringify(form)}`);
+  const fields = (await call(docs, "read_source", { source_key: form.source_key, mode: "fields" })).structuredContent;
+  check(fields.form.fillable === 7 && fields.pages[0].fields.some((f: { field_id: string; type: string }) => f.field_id === "color" && f.type === "radio_group"), `fields: ${JSON.stringify(fields.form)}`);
+  const badFill = await docs.callTool({ name: "fill_form", arguments: { source_key: form.source_key, values: [{ field_id: "colour", page: 1, value: "Blue" }, { field_id: "agree", page: 1, value: "On" }] } }, undefined, { timeout: 240000 });
+  check(badFill.isError && /2 problem\(s\)/.test(JSON.stringify(badFill.content)), `bad values should all be reported: ${JSON.stringify(badFill.content)}`);
+  const filledForm = await call(docs, "fill_form", { source_key: form.source_key, values: [{ field_id: "applicant.name", page: 1, value: "Łukasz Żółć" }, { field_id: "agree", page: 1, value: "Yes" }, { field_id: "color", page: 1, value: "Blue" }, { field_id: "country", page: 1, value: "CA" }] });
+  check(filledForm.structuredContent.kind === "pdf" && filledForm.structuredContent.page_count === 2 && filledForm.content.some((c) => c.type === "image"), `fill_form: ${JSON.stringify(filledForm.structuredContent)}`);
+  const formPage2 = await call(docs, "get_page_preview", { document_key: filledForm.structuredContent.document_key, page: 2 });
+  check(formPage2.content.some((c) => c.type === "image"), "filled form page 2 preview");
+  const formFile = (await call(docs, "save_files", { document_key: filledForm.structuredContent.document_key, files: ["pdf"] })).structuredContent.saved[0].path as string;
+  const reread = (await call(docs, "open_source", { files: [{ path: formFile }] })).structuredContent.sources[0];
+  const refilled = (await call(docs, "read_source", { source_key: reread.source_key, mode: "fields" })).structuredContent.pages[0].fields as { field_id: string; value: unknown }[];
+  check(refilled.find((f) => f.field_id === "applicant.name")?.value === "Łukasz Żółć" && refilled.find((f) => f.field_id === "color")?.value === "Blue", `saved form values: ${JSON.stringify(refilled)}`);
+  const nameWords = (await call(docs, "read_source", { source_key: reread.source_key, mode: "words", pages: { from: 1, to: 1 } })).structuredContent.pages[0].words as { text: string; font: string }[];
+  check(nameWords.some((w) => w.text === "Łukasz" && /NotoSans/.test(w.font)), `the name should be drawn in Noto Sans: ${JSON.stringify(nameWords.map((w) => [w.text, w.font]))}`);
+  const flatSource = join(temp, "flat.typ");
+  await writeFile(flatSource, flatFormTypst);
+  execFileSync(join(plugin, "tools", `typst${process.platform === "win32" ? ".exe" : ""}`), ["compile", "--font-path", join(plugin, "fonts"), flatSource, join(temp, "flat.pdf")], { stdio: "pipe" });
+  const flat = (await call(docs, "open_source", { files: [{ path: join(temp, "flat.pdf") }] })).structuredContent.sources[0];
+  const structure = (await call(docs, "read_source", { source_key: flat.source_key, mode: "form_structure" })).structuredContent.pages[0];
+  check(structure.checkboxes.length === 2 && structure.row_boundaries.length === 1 && structure.labels.some((l: { text: string }) => l.text === "Last"), `form_structure: ${JSON.stringify(structure).slice(0, 500)}`);
+  const entries = { pages: [{ page_number: 1, pdf_width: 612, pdf_height: 792 }], form_fields: [
+    { page_number: 1, description: "Last name", label_bounding_box: [72, 98, 119, 109.5], entry_bounding_box: [142, 96, 340, 112], entry_text: { text: "Simpson" } },
+    { page_number: 1, description: "Member before: Yes", label_bounding_box: [172, 138, 189, 149], entry_bounding_box: [160, 140, 169, 149], entry_text: { text: "X", font_size: 8 } },
+  ] };
+  const boxes = await call(docs, "check_form_boxes", { source_key: flat.source_key, fields: entries, preview_page: 1 });
+  check(boxes.structuredContent.valid === true && boxes.content.some((c) => c.type === "image"), `check_form_boxes: ${JSON.stringify(boxes.structuredContent)}`);
+  const annotated = await call(docs, "annotate_form", { source_key: flat.source_key, fields: entries });
+  check(annotated.structuredContent.written.length === 2 && annotated.content.some((c) => c.type === "image"), `annotate_form: ${JSON.stringify(annotated.structuredContent)}`);
+  step("forms: read and filled a fillable form (Noto Sans for Polish letters, values read back from the saved PDF), checked and wrote entries on a form without fields");
   const shown = await call(docs, "show_document", { document_key: key });
   const previews = (shown._meta as Record<string, string[]>)["doculizer/previews"]!;
   check(previews.length === pages && previews.every((p) => p.startsWith("data:image/png;base64,")), "preview card needs every page inline");

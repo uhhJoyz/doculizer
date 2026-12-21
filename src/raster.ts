@@ -15,6 +15,18 @@ export function crop(source: PNG, r: Region): PNG {
   return out;
 }
 export const cropPng = (png: Buffer, r: Region): Buffer => PNG.sync.write(crop(PNG.sync.read(png), r));
+// Rectangle outlines drawn onto an image (pixels; clipped to it), width px wide.
+export function outline(image: PNG, rects: (Region & { color: [number, number, number] })[], width = 2): PNG {
+  const set = (x: number, y: number, c: [number, number, number]) => { if (x >= 0 && y >= 0 && x < image.width && y < image.height) image.data.set([...c, 255], (y * image.width + x) * 4); };
+  for (const r of rects) {
+    const x0 = Math.round(r.x), y0 = Math.round(r.y), x1 = Math.round(r.x + r.width) - 1, y1 = Math.round(r.y + r.height) - 1;
+    for (let k = 0; k < width; k++) {
+      for (let x = x0; x <= x1; x++) { set(x, y0 + k, r.color); set(x, y1 - k, r.color); }
+      for (let y = y0; y <= y1; y++) { set(x0 + k, y, r.color); set(x1 - k, y, r.color); }
+    }
+  }
+  return image;
+}
 // Turn an image clockwise by a multiple of 90 degrees.
 export function rotate(source: PNG, degrees: 0 | 90 | 180 | 270): PNG {
   if (degrees === 0) return source;

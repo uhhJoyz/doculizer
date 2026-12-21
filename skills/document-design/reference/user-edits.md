@@ -14,10 +14,11 @@ If every file is `unchanged` (or nothing was saved yet), carry on with the reque
 
 ## Read every change
 
-Each change has `type` (inserted, deleted, changed, moved), `what` (text, formatting, style, list, alignment, cell, row, column, table, image, shape, text_box, page, page_setup, page_numbers, typst, block), `before`, `after`, word-level `edits`, `detail`, and `where`:
+Each change has `type` (inserted, deleted, changed, moved), `what` (text, formatting, style, list, alignment, cell, row, column, table, image, shape, text_box, page, page_setup, page_numbers, typst, block, field), `before`, `after`, word-level `edits`, `detail`, and `where`:
 
 - Structured designs: `block` (index into the `blocks` of that file's revision; `get_document` returns the spec), `item` for list items, `row` and `column` for table cells (row 0 is the header row), `span` for one span of rich text, or `part`: title, subtitle, header, footer, caption, callout_title, attribution. An insertion has `after`: the place it follows (`"start"`: before everything). Word files map exactly, through hidden bookmarks in every paragraph; PDF text is placed by where each block starts on the page, then by its text.
 - Typst designs: `page`, `box` (points from the top left) and `typst`: the source lines most likely writing that text, best first.
+- Filled forms (`kind: "pdf"`): `what: field` changes are values the user changed in their PDF viewer, with `where.field` (the `field_id`), `before` and `after`; text written by `annotate_form` that they changed has `where.entry` (its index in `form_fields`). The form's own printed text isn't theirs to revise (`representable: false`). Fill the form again from its source with `revises` and the complete values, their changes included ([forms.md](forms.md)).
 - `formatting` changes give `detail.before` and `detail.after` as spans you can paste into the spec (bold, italic, code, script, link, palette color role).
 - An added image (`what: image`, `type: inserted` or `changed`) was copied into the image folder: `detail.path`, with its `alt` and `width_pct`.
 - `representable: false` comes with a `reason`: the design can't hold that edit (an underline, a font size, a fourth heading level, a merged table cell). Never drop it silently.

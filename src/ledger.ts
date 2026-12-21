@@ -2,7 +2,7 @@
 // in the data folder apart from the expiring design jobs. A user may edit a saved
 // file long after its design expired, so per design with saved files the ledger
 // keeps its record, its canonical source (the spec, or the Typst with its images
-// or assets), its PDF and the Word exports that were saved, laid out as in the job
+// or assets; a filled form's record says how it was filled), its PDF and the Word exports that were saved, laid out as in the job
 // folder, plus one entry per saved file (path, SHA-256, size, mtime, time).
 // check_user_edits compares saved files with exactly what was delivered, and an
 // expired design is restored from here under its own key. Private (0700 folders,
@@ -28,6 +28,7 @@ export class Ledger {
   // The files a design's canonical version and renderings come from, relative to its job folder.
   static files(record: SavedDesign): string[] {
     return record.kind === "typst" ? ["document.pdf", join("typst", "document.typ"), ...record.assets.map((a) => join("typst", a))]
+      : record.kind === "pdf" ? ["document.pdf"] // a filled form: its record says how it was made
       : ["document.pdf", "document.json", "document.typ", ...record.images ?? []];
   }
   // Keep a design's files (copied once; they never change in a job), the saved

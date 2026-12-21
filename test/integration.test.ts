@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { unzipSync, strFromU8 } from "fflate";
@@ -12,6 +13,9 @@ import { sample, testConfig } from "./helpers.js";
 import { defaultPalette } from "../src/preference-defaults.js";
 import { PREAMBLE, pageCall, pageFunction, rotatedCall, type ReadPage, type ReadWord } from "./recreation.js";
 import { formatText, replaceText } from "./native-edit.js";
+import { fillableForm, flatFormTypst } from "./form-fixture.js";
+import { readPdfPages } from "../src/edits.js";
+import { PDFDocument } from "pdf-lib";
 
 const enabled = process.env.DOCULIZER_INTEGRATION === "1";
 // The text of a DOCX's runs in document order, text boxes included (WordCraft's text export leaves those out).
@@ -565,5 +569,129 @@ test("user edits to a Typst design: its Word copy's text boxes, its PDF and its 
     assert.deepEqual(of("docx_editable").map((c) => [c.what, c.where.page, c.where.typst.map((t: { line: number }) => t.line)]), [["text", 1, [lineOf("strongly")]], ["formatting", 1, [lineOf("Costs")]]]);
     assert.deepEqual(of("pdf").map((c) => [c.before, c.after, c.where.typst.map((t: { line: number }) => t.line)]), [["grew", "rose", [lineOf("grew")]]]);
     assert.deepEqual(of("typst").map((c) => [c.where.line, c.after.includes('"rose"')]), [[lineOf("fell"), true]]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+// Dark pixels in a rectangle of a page image.
+const darkIn = (png: PNG, r: { x: number; y: number; width: number; height: number }) => {
+  let n = 0;
+  for (let y = Math.max(0, Math.round(r.y)); y < Math.min(png.height, Math.round(r.y + r.height)); y++) for (let x = Math.max(0, Math.round(r.x)); x < Math.min(png.width, Math.round(r.x + r.width)); x++) {
+    const i = (y * png.width + x) * 4; if (png.data[i]! + png.data[i + 1]! + png.data[i + 2]! < 300) n++;
+  }
+  return n;
+};
+const bundledFonts = existsSync("build/doculizer-linux-x64/fonts") ? ["build/doculizer-linux-x64/fonts"] : [];
+test("forms: a fillable form's preview shows its fields; filled (Unicode in Noto Sans), previewed and zoomed page by page, copied to Word, saved, edited in a viewer, revised and restored", { skip: !enabled, timeout: 240000 }, async () => {
+  const cfg = await testConfig(bundledFonts.length ? { fontPaths: bundledFonts } : {}), service = new DocumentService(cfg), dir = cfg.dataDir;
+  await service.init();
+  try {
+    await writeFile(join(dir, "application.pdf"), await fillableForm());
+    const { sources } = await service.sources.open([{ path: join(dir, "application.pdf") }]), opened = sources[0] as Record<string, any>;
+    assert.equal(opened.status, "ok", opened.error);
+    assert.deepEqual([opened.has_form_fields, opened.fillable_fields], [true, 7]);
+    const fields = ((await service.sources.read(opened.source_key, "fields")) as { pages: Record<string, any>[] }).pages;
+    const office = fields[0]!.fields.find((f: Record<string, any>) => f.field_id === "office.use"), px = cfg.dpi / 72;
+    const scaled = (b: { x: number; y: number; width: number; height: number }) => ({ x: b.x * px + 4, y: b.y * px + 4, width: b.width * px - 8, height: b.height * px - 8 });
+    // Typst draws no annotations; the source preview renders the view copy, so the read-only value shows.
+    const source = await service.store.authorizeSource(opened.source_key), sourcePage = PNG.sync.read((await service.pagePreview(service.sources.pageSource(source), 1)).png);
+    assert.ok(darkIn(sourcePage, scaled(office.box)) > 50, "the field's current value is drawn in the source preview");
+    const nameBox = fields[0]!.fields.find((f: Record<string, any>) => f.field_id === "applicant.name").box;
+    assert.equal(darkIn(sourcePage, scaled(nameBox)), 0, "the empty field is empty");
+
+    const name = bundledFonts.length ? "Łukasz Żółć" : "Ada Lovelace";
+    const values = [{ field_id: "applicant.name", page: 1, value: name }, { field_id: "agree", page: 1, value: "Yes" }, { field_id: "color", page: 1, value: "Blue" }, { field_id: "country", page: 1, value: "CA" }, { field_id: "code", page: 2, value: "AB12" }];
+    await assert.rejects(service.fillForm({ source_key: opened.source_key, values: [...values, { field_id: "langs", page: 1, value: "Latin" }, { field_id: "color", page: 2, value: "Red" }] }), /3 problem\(s\); nothing was written[\s\S]*Latin[\s\S]*more than once[\s\S]*not page 2/);
+    const filled = await service.fillForm({ source_key: opened.source_key, values });
+    const { record, documentKey } = filled;
+    assert.deepEqual([record.kind, record.pages, record.title, filled.filled, filled.unfilled_required, record.view], ["pdf", 2, "application (filled)", 5, undefined, "view.pdf"]);
+    const page1 = PNG.sync.read(await service.pageImage(record, 1));
+    assert.ok(darkIn(page1, scaled(nameBox)) > 200, "the filled value shows in the design's preview");
+    assert.ok(darkIn(page1, scaled(office.box)) > 50);
+    // Other pages render on first use; zooms re-render from the view copy.
+    const page2 = await service.pagePreview(service.designPages(record), 2);
+    assert.ok(darkIn(PNG.sync.read(page2.png), { x: 100 * px, y: (792 - 722) * px, width: 100 * px, height: 22 * px }) > 50, "page 2's value");
+    const zoom = await service.pagePreview(service.designPages(record), 1, { x: Math.round(nameBox.x * px), y: Math.round(nameBox.y * px), width: Math.round(nameBox.width * px), height: Math.round(nameBox.height * px) }, 3);
+    assert.deepEqual(zoom.crop, { x: Math.round(nameBox.x * px), y: Math.round(nameBox.y * px), width: Math.round(nameBox.width * px), height: Math.round(nameBox.height * px) });
+    assert.ok(darkIn(PNG.sync.read(zoom.png), { x: 0, y: 0, width: 10000, height: 10000 }) > 1000, "the zoomed value is sharp lettering");
+    // The filled PDF is the form, still fillable, with the values set.
+    const delivered = await readFile(join(service.store.dir(record.id), "document.pdf")), reread = await PDFDocument.load(delivered);
+    assert.deepEqual([reread.getForm().getTextField("applicant.name").getText(), reread.getForm().getCheckBox("agree").isChecked(), reread.getForm().getFields().length], [name, true, 7]);
+    assert.deepEqual(service.view(record, documentKey).saveable_files, ["pdf"]);
+    await assert.rejects(service.saveFiles(documentKey, ["pdf", "typst"]), /filled form is the form's own PDF/);
+
+    // A Word copy on request: the view copy's pages rebuilt, values as text.
+    const { info } = await service.export(documentKey, "editable");
+    assert.equal(info.pages?.length, 2); assert.match(info.verification, /of 2 match/);
+    const xml = strFromU8(unzipSync(await readFile(join(service.store.dir(record.id), info.file)))["word/document.xml"]!);
+    assert.ok(wordText(xml).includes(name.split(" ")[0]!) && wordText(xml).includes("Canada"), "values are text in the Word copy");
+
+    // Saved, then changed in a viewer: the field edit is found and is revisable.
+    const saved = await service.saveFiles(documentKey, ["pdf"]);
+    assert.equal(saved.edit_tracking, undefined);
+    const edited = await PDFDocument.load(await readFile(saved.saved[0]!.path));
+    edited.getForm().getTextField("code").setText("ZZ99");
+    await writeFile(saved.saved[0]!.path, await edited.save());
+    const check = await service.checkUserEdits(documentKey);
+    const file = check.files[0] as Record<string, any>;
+    assert.equal(file.status, "modified");
+    assert.deepEqual(file.changes.filter((c: Record<string, any>) => c.what === "field").map((c: Record<string, any>) => [c.where.field, c.before, c.after, c.representable]), [["code", "AB12", "ZZ99", true]]);
+    const revised = await service.fillForm({ source_key: opened.source_key, values: values.map((v) => v.field_id === "code" ? { ...v, value: "ZZ99" } : v), revises: documentKey });
+    assert.equal(service.view(revised.record, revised.documentKey).revision, 2);
+    const form = (revised.record as { form: { tool: string; values: unknown[] } }).form;
+    assert.deepEqual([form.tool, form.values.length], ["fill_form", 5]);
+
+    // Expired: restored from the ledger with its key; pages render again on demand.
+    await service.store.remove(record.id);
+    const restored = await service.authorize(documentKey);
+    assert.equal(restored.kind, "pdf");
+    assert.ok(darkIn(PNG.sync.read(await service.pageImage(restored, 1)), scaled(nameBox)) > 200);
+
+    // Flattened on request: values fixed in the page content, no fields left.
+    const flat = await service.fillForm({ source_key: opened.source_key, values, flatten: true });
+    const flatPdf = await PDFDocument.load(await readFile(join(service.store.dir(flat.record.id), "document.pdf")));
+    assert.equal(flatPdf.getForm().getFields().length, 0);
+    assert.equal(flat.record.view, null, "nothing left to draw for previews");
+    assert.ok(darkIn(PNG.sync.read(await service.pageImage(flat.record, 1)), scaled(nameBox)) > 200);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+test("forms without fields: structure read, boxes in image pixels checked with a validation image, entries written where they belong", { skip: !enabled, timeout: 180000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
+  await service.init();
+  try {
+    await writeFile(join(dir, "flat.typ"), flatFormTypst);
+    await run(cfg.typst, ["compile", ...cfg.fontPaths.flatMap((p) => ["--font-path", p]), "flat.typ", "flat.pdf"], dir);
+    const { sources } = await service.sources.open([{ path: join(dir, "flat.pdf") }]), opened = sources[0] as Record<string, any>;
+    assert.deepEqual([opened.status, opened.has_form_fields, opened.fillable_fields], ["ok", false, undefined]);
+    const structure = ((await service.sources.read(opened.source_key, "form_structure")) as { pages: Record<string, any>[] }).pages[0]!;
+    const label = (text: string) => structure.labels.find((l: Record<string, any>) => l.text === text);
+    assert.ok(label("Last") && label("First") && label("Yes"));
+    assert.deepEqual(structure.lines.map((l: Record<string, number>) => [l.y, l.x0, l.x1]), [[112, 140, 340], [112, 420, 540], [130, 50, 562], [160, 50, 562]]);
+    assert.deepEqual(structure.checkboxes.map((c: Record<string, number>) => [c.x0, c.top, c.center_x, c.center_y]), [[160, 140, 164.5, 144.5], [200, 140, 204.5, 144.5]]);
+    assert.deepEqual(structure.row_boundaries, [{ row_top: 130, row_bottom: 160, row_height: 30 }]);
+    // Approach B: boxes in pixels of the full page image (144 DPI: two per point).
+    const preview = await service.pagePreview(service.sources.pageSource(await service.store.authorizeSource(opened.source_key)), 1), k = preview.page_width / 612;
+    const px = (b: number[]) => b.map((v) => Math.round(v * k));
+    const fields = { pages: [{ page_number: 1, image_width: preview.page_width, image_height: preview.page_height }], form_fields: [
+      { page_number: 1, description: "Last name", field_label: "Last name", label_bounding_box: px([72, 98, 119, 109.5]), entry_bounding_box: px([142, 96, 340, 112]), entry_text: { text: "Simpson" } },
+      { page_number: 1, description: "First name", field_label: "First name", label_bounding_box: px([360, 98, 408, 109.5]), entry_bounding_box: px([422, 96, 540, 112]), entry_text: { text: "Homer Jay" } },
+      { page_number: 1, description: "Member before: Yes", field_label: "Yes", label_bounding_box: px([172, 138, 189, 149]), entry_bounding_box: px([160, 140, 169, 149]), entry_text: { text: "X", font_size: 8 } },
+    ] };
+    const checked = await service.checkFormBoxes({ source_key: opened.source_key, fields, preview_page: 1 });
+    assert.deepEqual([checked.result.valid, checked.result.coordinate_system, checked.result.errors], [true, "image", []]);
+    const validation = PNG.sync.read(checked.png!), at = (x: number, y: number) => [...validation.data.subarray((Math.round(y * k) * validation.width + Math.round(x * k)) * 4, (Math.round(y * k) * validation.width + Math.round(x * k)) * 4 + 3)];
+    assert.deepEqual(at(240, 96), [255, 0, 0], "entry boxes outlined red"); assert.deepEqual(at(90, 98), [0, 0, 255], "label boxes blue");
+    const made = await service.annotateForm({ source_key: opened.source_key, fields });
+    assert.deepEqual(made.written.map((w) => w.box_pt), [[142, 96, 340, 112], [422, 96, 540, 112], [160, 140, 169, 149]], "pixels converted to points");
+    const pdfWords = (await readPdfPages(new Uint8Array(await readFile(join(service.store.dir(made.record.id), "document.pdf"))), cfg.pdfjsData, 5))[0]!.words;
+    const word = (t: string) => pdfWords.find((w) => w.text === t)!;
+    assert.ok(word("Simpson").x >= 142 && word("Simpson").y >= 96 && word("Simpson").y + word("Simpson").height <= 113, JSON.stringify(word("Simpson")));
+    assert.ok(word("Jay").x > 422 && word("Jay").x + word("Jay").width < 540);
+    assert.ok(Math.abs(word("X").x + word("X").width / 2 - 164.5) < 0.6, "the checkbox mark is centered in its box");
+    const page = PNG.sync.read(await service.pageImage(made.record, 1));
+    assert.ok(darkIn(page, { x: 142 * k, y: 98 * k, width: 60 * k, height: 12 * k }) > 100, "the entry is drawn on the page");
+    assert.equal(made.record.view, null, "drawn text needs no view copy");
+    const saved = await service.saveFiles(made.documentKey, ["pdf"]);
+    assert.equal(((await service.checkUserEdits(made.documentKey)).files[0] as Record<string, unknown>).status, "unchanged");
+    assert.match(saved.saved[0]!.path, /flat \(filled\)\.pdf$/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

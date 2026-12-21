@@ -1,11 +1,11 @@
 interface:
   display_name: "Doculizer document design"
-  short_description: "Saved-default Typst designs, WordCraft exports, reading and recreating source files, folding in the user's own edits"
+  short_description: "Saved-default Typst designs, WordCraft exports, reading and recreating source files, filling PDF forms, folding in the user's own edits"
 dependencies:
   tools:
     - type: "mcp"
       value: "doculizer"
-      description: "Palette-aware Typst design, text wrapped around images, page-by-page previews with zoom, WordCraft export and saving files; opening and reading the user's PDF, Word and text files: text, layout, positioned words, vectors, tables (CSV), images, links and metadata; recreating files in sandboxed Typst, checked page by page against the originals, with merge, split, reorder, rotate, crop and watermark recipes, editable Word copies of recreations whose placed text boxes and tables are checked page by page against the PDF, and finding the user's own edits to delivered PDF and Word files (mapped to the design's blocks or Typst lines, with comments, tracked changes and annotations apart) so revisions fold them in (bundled local server)"
+      description: "Palette-aware Typst design, text wrapped around images, page-by-page previews with zoom, WordCraft export and saving files; opening and reading the user's PDF, Word and text files: text, layout, positioned words, vectors, tables (CSV), images, links and metadata; recreating files in sandboxed Typst, checked page by page against the originals, with merge, split, reorder, rotate, crop and watermark recipes, editable Word copies of recreations whose placed text boxes and tables are checked page by page against the PDF, finding the user's own edits to delivered PDF and Word files (mapped to the design's blocks or Typst lines, with comments, tracked changes and annotations apart) so revisions fold them in, and filling the user's PDF forms: fillable fields read and filled with every value checked first, or entries placed from the form's structure or zoomed previews, checked for overlaps and fit, and written onto forms without fields (bundled local server)"
     - type: "mcp"
       value: "vectorcraft"
       description: "Vector artwork for document images, planned, viewed and sanity-checked by the image protocol, exported into Doculizer's image folder (bundled local server)"

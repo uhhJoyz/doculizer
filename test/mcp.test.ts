@@ -25,7 +25,7 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
   const { client, close } = await connect(service);
   try {
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["check_user_edits", "design_document", "design_typst", "export_docx", "get_design_options", "get_document", "get_page_preview", "get_preferences", "open_source", "read_source", "record_color_term", "save_files", "save_preferences", "save_tables", "show_document", "show_onboarding"]);
+    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["annotate_form", "check_form_boxes", "check_user_edits", "design_document", "design_typst", "export_docx", "fill_form", "get_design_options", "get_document", "get_page_preview", "get_preferences", "open_source", "read_source", "record_color_term", "save_files", "save_preferences", "save_tables", "show_document", "show_onboarding"]);
     const pageTool = tools.tools.find((t) => t.name === "get_page_preview")!;
     assert.deepEqual(pageTool.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
     assert.deepEqual(pageTool.inputSchema.required, ["page"], "document_key is one of the alternative page sources");
@@ -333,7 +333,7 @@ test("source tools: schemas, annotations, batches, bounded reads, cached source 
     assert.deepEqual(tool("read_source").annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true });
     assert.deepEqual(tool("save_tables").annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
     assert.deepEqual(tool("read_source").inputSchema.required?.sort(), ["mode", "source_key"]);
-    assert.deepEqual((tool("read_source").inputSchema.properties?.mode as { enum: string[] }).enum, ["text", "layout", "words", "vectors", "tables", "images", "annotations", "structure"]);
+    assert.deepEqual((tool("read_source").inputSchema.properties?.mode as { enum: string[] }).enum, ["text", "layout", "words", "vectors", "tables", "images", "annotations", "fields", "form_structure", "structure"]);
     assert.match(tool("read_source").description!, /untrusted data/); assert.match(tool("open_source").description!, /untrusted data/);
     assert.deepEqual(tool("get_page_preview").inputSchema.required, ["page"]);
 
@@ -376,5 +376,51 @@ test("source tools: schemas, annotations, batches, bounded reads, cached source 
     assert.deepEqual(preview.structuredContent, { page: 2, page_count: 3, page_width: 300, page_height: 200, crop: { x: 10, y: 10, width: 50, height: 40 }, scale: 1 });
     const missingPage = await call("get_page_preview", { source_key: key, page: 4 });
     assert.match(JSON.stringify(missingPage.content), /Page 4 does not exist: this file has 3 page/);
+  } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("form tools: schemas, annotations, a PDF without fields, every box error at once, and refused fills make no design", async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  await service.init();
+  const { client, close } = await connect(service);
+  try {
+    const tools = (await client.listTools()).tools, tool = (name: string) => tools.find((t) => t.name === name)!;
+    assert.deepEqual(tool("check_form_boxes").annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
+    for (const name of ["fill_form", "annotate_form"]) {
+      assert.deepEqual(tool(name).annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
+      assert.deepEqual(Object.keys(tool(name).inputSchema.properties!).filter((k) => /revises|replaces/.test(k)), ["revises", "replaces"]);
+      assert.match(tool(name).description!, /[Nn]ever invent[\s\S]*submit/);
+    }
+    assert.deepEqual(tool("fill_form").inputSchema.required?.sort(), ["source_key", "values"]);
+    assert.deepEqual(tool("check_form_boxes").inputSchema.required?.sort(), ["fields", "source_key"]);
+    assert.deepEqual(tool("annotate_form").inputSchema.required?.sort(), ["fields", "source_key"]);
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
+    const unknown = `${"a".repeat(32)}.${"b".repeat(64)}`, fields = { pages: [{ page_number: 1, pdf_width: 595, pdf_height: 842 }], form_fields: [{ page_number: 1, description: "Name", entry_bounding_box: [100, 100, 300, 120], entry_text: { text: "Ada" } }] };
+    for (const [name, args, message] of [
+      ["fill_form", { source_key: unknown, values: [{ field_id: "a", page: 1, value: "x" }] }, /Unknown or expired source file/],
+      ["fill_form", { source_key: unknown, values: [] }, /values/],
+      ["annotate_form", { source_key: unknown, fields: { ...fields, pages: [{ page_number: 1, pdf_width: 595, pdf_height: 842, dpi: 72 }] } }, /Unrecognized|dpi/],
+      ["check_form_boxes", { source_key: unknown, fields }, /Unknown or expired source file/],
+    ] as const) {
+      const reply = await call(name, args);
+      assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
+    }
+    // A PDF without fields: fill_form says to annotate instead; a bad value list never writes anything.
+    const plain = join(cfg.dataDir, "plain.pdf");
+    await writeFile(plain, makePdf({ pages: fixturePages() }));
+    const key = ((await call("open_source", { files: [{ path: plain }] })).structuredContent as { sources: { source_key: string; fillable_fields?: number }[] }).sources[0]!.source_key;
+    const read = (await call("read_source", { source_key: key, mode: "fields" })).structuredContent as Record<string, any>;
+    assert.deepEqual(read.form, { fields: 0, fillable: 0, pages: [] }); assert.match(read.note, /form_structure[\s\S]*annotate_form/);
+    const noFields = await call("fill_form", { source_key: key, values: [{ field_id: "a", page: 1, value: "x" }] });
+    assert.match(JSON.stringify(noFields.content), /no fillable fields/);
+    const structure = (await call("read_source", { source_key: key, mode: "form_structure", pages: { from: 1, to: 1 } })).structuredContent as Record<string, any>;
+    assert.ok(structure.pages[0].labels.some((l: { text: string }) => l.text === "Fixture"));
+    assert.deepEqual(structure.pages[0].row_boundaries, []);
+    const boxes = (await call("check_form_boxes", { source_key: key, fields: { ...fields, form_fields: [...fields.form_fields, { page_number: 1, description: "Twin", entry_bounding_box: [200, 110, 250, 130] }] } })).structuredContent as Record<string, any>;
+    assert.equal(boxes.valid, false); assert.match(boxes.errors.join("\n"), /overlaps/);
+    const before = (await readdir(cfg.dataDir)).filter((d) => /^[a-f0-9]{32}$/.test(d)).length;
+    const bad = await call("annotate_form", { source_key: key, fields: { ...fields, form_fields: [{ ...fields.form_fields[0], entry_bounding_box: [100, 100, 300, 104] }] } });
+    assert.match(JSON.stringify(bad.content), /problem\(s\)[\s\S]*too short/);
+    assert.equal((await readdir(cfg.dataDir)).filter((d) => /^[a-f0-9]{32}$/.test(d)).length, before, "a refused fill makes no design");
   } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });

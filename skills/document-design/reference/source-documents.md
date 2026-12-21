@@ -13,7 +13,7 @@ Call `open_source` with `files: [{ "path": "<absolute path>" }]`, up to 20 files
 - Each file's type comes from its content, not its name. A file that isn't one of the supported kinds fails with a clear error.
 - WordCraft converts every non-PDF file to a **reference PDF** (`reference_pdf` in the result): its pages, positions and previews are what `read_source` and `get_page_preview` show. Mode `structure` adds WordCraft's view of the original's paragraphs, styles, lists and tables. Pictures that an HTML, Markdown or LaTeX file only links to are not loaded.
 - Each opened file gets a `source_key`; keep it in context. Files stay available for about a week, like designs. The file itself is copied; later changes to the original need `open_source` again.
-- The result lists `page_count`, the first 20 pages (size in points, `rotation`, `has_text_layer`, `char_count`, `image_count`), `metadata` (title, author, subject, keywords, creator, producer, created, modified, PDF version), `encrypted` and `has_form_fields`.
+- The result lists `page_count`, the first 20 pages (size in points, `rotation`, `has_text_layer`, `char_count`, `image_count`), `metadata` (title, author, subject, keywords, creator, producer, created, modified, PDF version), `encrypted`, `has_form_fields` and, for a form, `fillable_fields`. To fill in a form, follow [forms.md](forms.md).
 - **Batches:** one failed file never stops the others. Report every file with `status: "error"` and its `error` to the user, and carry on with the files that opened.
 - A PDF that needs a password to open fails with `encrypted: true`. Opening it isn't supported in this version: ask the user for an unprotected copy, and never guess passwords. `encrypted: true` on a file that opened means it only restricts editing or printing; read it normally.
 - Limits: 200 MB and 2,000 pages per file.
@@ -31,13 +31,15 @@ Call `read_source` with the `source_key`, a `mode` and `pages: { "from": n, "to"
 | `tables` | Detected tables: `rows` of cell text, `column_bounds`, `row_bounds`, merged-cell `spans`, `method` | Reusing tables, CSV export |
 | `images` | Embedded images saved as PNG files in `image_folder`: absolute `path`, box, `pixel_width`/`pixel_height` | Reusing pictures and logos |
 | `annotations` | Links (`url`, or the `page` they jump to), notes and form fields, with boxes | Keeping links, reading comments |
+| `fields` | A PDF form's fillable fields: `field_id`, `type`, `rect` (PDF coordinates, y up) and `box`, the values each takes, current `value`, `label`, `required`, `read_only` | Filling a form with `fill_form` ([forms.md](forms.md)) |
+| `form_structure` | A form's labels (`x0`, `top`, `x1`, `bottom`), horizontal lines, checkboxes with centers and row boundaries | Placing entries on a form without fields ([forms.md](forms.md)) |
 | `structure` | WordCraft's document structure (non-PDF files only) | Headings, list levels, styles and tables of a Word or other text file |
 
 Positions are PDF points on the page as displayed (its rotation applied): origin at the top left, y down; `x`, `y` is a box's top-left corner. In a page preview at scale 1 they are points × `page_width` / `width_pt` pixels.
 
 ## Look at the pages
 
-`get_page_preview` takes the `source_key` instead of a `document_key` and renders that page (pages are rendered when first asked for). Look at a page whenever the text leaves something unclear: charts, figures, signatures, stamps, handwriting, the reading order of a complex layout, or a table the detector may have missed. Zoom with `region` and `scale` as for designs.
+`get_page_preview` takes the `source_key` instead of a `document_key` and renders that page (pages are rendered when first asked for). Form fields, notes, stamps and other annotations are drawn as a PDF viewer shows them, and `words`, `vectors` and `form_structure` include their text and shapes too. Look at a page whenever the text leaves something unclear: charts, figures, signatures, stamps, handwriting, the reading order of a complex layout, or a table the detector may have missed. Zoom with `region` and `scale` as for designs.
 
 **Pages without a text layer.** A page with `has_text_layer: false` (and a `note` saying so) is an image: a scan, a photo of a page, or text drawn as outlines. There is no text to extract; read it from `get_page_preview`, zoomed in, and tell the user the text came from reading the page image, so names and numbers should be checked. <!-- OCR hook: when OCR is available, describe here how to get these pages' text. -->
 

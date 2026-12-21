@@ -5,6 +5,7 @@ import type { Config } from "./config.js";
 import type { DocumentSpec } from "./model.js";
 import type { SourceInfo } from "./sources.js";
 import type { Comparison } from "./recreate.js";
+import type { Bounds, FillValue, FormLayout } from "./forms.js";
 import { ToolError } from "./process.js";
 
 export interface ExportInfo {
@@ -43,7 +44,18 @@ export interface SavedTypst extends Design {
   sizes: [width: number, height: number][]; // each page's size in points
   comparison?: Comparison; // the check against source pages, without its images
 }
-export type SavedDesign = SavedDocument | SavedTypst;
+// A design that is a PDF itself: the user's form, filled (fill_form) or written
+// on (annotate_form). Its job holds document.pdf, the deliverable, and view.pdf
+// when the PDF has annotations (its fields) whose appearances previews must draw.
+export interface SavedPdf extends Design {
+  kind: "pdf"; title: string;
+  sizes: [width: number, height: number][]; // each page's size in points, as displayed
+  view: string | null;
+  form: FormMade;
+}
+// How a form design was made, enough to make it again with changes.
+export type FormMade = { tool: "fill_form"; source: string; values: FillValue[]; flatten: boolean } | { tool: "annotate_form"; source: string; fields: FormLayout; entries: { index: number; page: number; box: Bounds }[] };
+export type SavedDesign = SavedDocument | SavedTypst | SavedPdf;
 export interface SavedSource extends Job { kind: "source"; source: SourceInfo }
 type Saved = SavedDesign | SavedSource;
 export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -69,6 +81,7 @@ export class Store {
   }
   async create(spec: DocumentSpec) { const { record, key } = await this.job<SavedDocument>({ spec, exports: {} }); return { record, documentKey: key }; }
   async createTypst(title: string) { const { record, key } = await this.job<SavedTypst>({ kind: "typst", title, assets: [], sizes: [], exports: {} }); return { record, documentKey: key }; }
+  async createPdf(title: string, form: FormMade) { const { record, key } = await this.job<SavedPdf>({ kind: "pdf", title, sizes: [], view: null, form, exports: {} }); return { record, documentKey: key }; }
   async createSource(source: SourceInfo) { const { record, key } = await this.job<SavedSource>({ kind: "source", source }); return { record, sourceKey: key }; }
   private async job<T extends Saved>(fields: Omit<T, keyof Job>) {
     await this.room();

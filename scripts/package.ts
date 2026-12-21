@@ -160,9 +160,16 @@ const bundle = await build({
 });
 const packages = new Set(Object.keys(bundle.metafile.inputs).map((input) => /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(input)?.[1]).filter((p): p is string => !!p));
 const licenses: string[] = [];
+// A package without a license file (such as @pdf-lib/fontkit) is recorded by what its package.json declares.
+const declared = async (pkg: string) => {
+  const meta = JSON.parse(await readFile(join(pkg, "package.json"), "utf8")) as { version?: string; license?: string; author?: unknown; contributors?: unknown[]; repository?: unknown };
+  const person = (p: unknown) => typeof p === "string" ? p : (p as { name?: string })?.name ?? "";
+  const source = typeof meta.repository === "string" ? meta.repository : (meta.repository as { url?: string } | undefined)?.url;
+  return `No license file ships with version ${meta.version} of this package; its package.json declares the ${meta.license ?? "unstated"} license.${meta.author ? ` Author: ${person(meta.author)}.` : ""}${meta.contributors?.length ? ` Contributors: ${meta.contributors.map(person).join(", ")}.` : ""}${source ? ` Source: ${source}` : ""}`;
+};
 for (const pkg of [...packages].sort()) {
   const license = (await readdir(pkg)).find((name) => /^licen[cs]e/i.test(name));
-  licenses.push(`## ${pkg.slice(pkg.lastIndexOf("node_modules/") + "node_modules/".length)}\n\n${license ? await readFile(join(pkg, license), "utf8") : "See the package's published license."}`);
+  licenses.push(`## ${pkg.slice(pkg.lastIndexOf("node_modules/") + "node_modules/".length)}\n\n${license ? await readFile(join(pkg, license), "utf8") : await declared(pkg)}`);
 }
 await writeFile(join(out, "notices", "server-dependencies.md"), `# Bundled server dependencies\n\n${licenses.join("\n\n")}\n`);
 // pdf.js (bundled into the server) reads its standard fonts, CMaps, CMYK color

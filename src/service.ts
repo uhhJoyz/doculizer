@@ -7,17 +7,21 @@ import { makeTypst, quote } from "./typst.js";
 import { DESIGN_PROPERTY, editableDocument, layoutDocument, visualDocument, type NativeDocument, type RasterImage } from "./wordcraft.js";
 import { layoutPage, metricsProbe, pageFaces, readLayout, type Face, type LayoutMode, type LayoutPage } from "./word-layout.js";
 import { execute, Gate, offlineEnv, run, ToolError } from "./process.js";
-import { equal, hash, Store, UnknownKey, type BlockStart, type SavedDesign, type SavedDocument, type SavedTypst, type ExportInfo, type PageMatch } from "./store.js";
+import { equal, hash, Store, UnknownKey, type BlockStart, type FormMade, type SavedDesign, type SavedDocument, type SavedPdf, type SavedTypst, type ExportInfo, type PageMatch } from "./store.js";
 import { Ledger, type Kept, type SavedEntry } from "./ledger.js";
-import { blockLocator, conflicts, pdfChanges, readPdfPages, specChanges, typstLocator, typstSourceChanges, wordCopyChanges, wordDocumentChanges, type DiffContext, type FileDiff, type Native } from "./edits.js";
+import { blockLocator, conflicts, formChanges, formLocator, pdfChanges, readPdfPages, specChanges, typstLocator, typstSourceChanges, wordCopyChanges, wordDocumentChanges, type DiffContext, type FileDiff, type Native } from "./edits.js";
 import type { Config } from "./config.js";
 import { ColorTermsStore, PreferencesStore } from "./preferences.js";
 import { defaultPalette } from "./preference-defaults.js";
 import { fileStem, numbered, writeNew } from "./files.js";
-import { MAX_SOURCE_BYTES, SourceService, sourceKind, type PageSource } from "./sources.js";
+import { MAX_SOURCE_BYTES, SourceService, pagesTypst, renderPdfPages, sourceKind, type PageSource } from "./sources.js";
+import {
+  annotateFormSchema, checkFormBoxesSchema, checkLayout, checkValues, drawEntries, editablePdf, EntryFonts, fillFields, fillFormSchema, flattenFields, formFields, unfilledRequired, viewCopy, type FormField,
+} from "./forms.js";
+import { PDFDocument } from "pdf-lib";
 import { charCount, loadPdf, pageInfo, textRuns } from "./pdf.js";
 import { compareDesign, MAX_PAGE_SIDE, packageImports, typstDesignSchema } from "./recreate.js";
-import { comparePng, cropPng, matchPages, matchPasses, pngSize, type Region } from "./raster.js";
+import { comparePng, cropPng, matchPages, matchPasses, outline, pngSize, type Region } from "./raster.js";
 import { PNG } from "pngjs";
 export { fileStem } from "./files.js";
 export { comparePng, cropPng, pngSize, type Region } from "./raster.js";
@@ -69,6 +73,7 @@ export class DocumentService {
         record.exports = Object.fromEntries(Object.entries(record.exports).filter(([, e]) => exports.has(e!.file)));
         const png = ["--format", "png", "--ppi", String(this.cfg.dpi)];
         if (record.kind === "typst") await this.compileTypst(record, png, "page-{p}.png");
+        else if (record.kind === "pdf") await this.formView(record); // its pages render on first use
         else await this.typst(["compile", "--root", dir, ...png, "document.typ", "page-{p}.png"], dir);
         await this.store.save(record);
         return record;
@@ -285,10 +290,11 @@ export class DocumentService {
   private async buildExport(record: SavedDesign, mode: "visual" | "editable"): Promise<ExportInfo> {
     const dir = this.store.dir(record.id), stem = `document-${mode}`;
     let native;
+    if (record.kind === "pdf") await this.renderForm(record, Array.from({ length: record.pages }, (_, i) => i + 1));
     if (mode === "visual") {
-      const size = (i: number) => record.kind === "typst" ? { w: record.sizes[i]![0], h: record.sizes[i]![1] } : dimensions(record.spec);
-      native = await visualDocument(record.kind === "typst" ? { title: record.title } : record.spec, Array.from({ length: record.pages }, (_, i) => ({ file: join(dir, `page-${i + 1}.png`), ...size(i) })));
-    } else if (record.kind === "typst") return this.saveExport(record, await this.editableCopy(dir, record.title, record.sizes, `${record.id} ${mode}`));
+      const size = (i: number) => record.kind === undefined ? dimensions(record.spec) : { w: record.sizes[i]![0], h: record.sizes[i]![1] };
+      native = await visualDocument(record.kind === undefined ? record.spec : { title: record.title }, Array.from({ length: record.pages }, (_, i) => ({ file: join(dir, `page-${i + 1}.png`), ...size(i) })));
+    } else if (record.kind !== undefined) return this.saveExport(record, await this.editableCopy(dir, record.kind === "pdf" ? record.view ?? "document.pdf" : "document.pdf", record.title, record.sizes, `${record.id} ${mode}`));
     else native = editableDocument(record.spec, await this.rasterImages(record));
     const info = { pages: await this.writeDocx(dir, stem, native, `${record.id} ${mode}`) };
     const warnings = mode === "visual"
@@ -329,14 +335,14 @@ export class DocumentService {
   }
   // An editable Word copy of a PDF, rebuilt from its pages (word-layout.ts) and
   // checked page by page against their images with the recreation check. dir
-  // holds document.pdf, its page-N.png renders at the preview resolution and
-  // receives document-editable.docx; sizes are its pages' sizes in points. Pages
-  // the structured layout (Word tables, paragraphs sharing text boxes) does not
-  // reproduce are laid out again line by line; pages that still differ are
-  // listed, never passed off as matching.
-  private async editableCopy(dir: string, title: string, sizes: [number, number][], tag: string): Promise<ExportInfo> {
+  // holds pdf (the file its page-N.png renders at the preview resolution come
+  // from) and receives document-editable.docx; sizes are its pages' sizes in
+  // points. Pages the structured layout (Word tables, paragraphs sharing text
+  // boxes) does not reproduce are laid out again line by line; pages that still
+  // differ are listed, never passed off as matching.
+  private async editableCopy(dir: string, pdf: string, title: string, sizes: [number, number][], tag: string): Promise<ExportInfo> {
     const stem = "document-editable", n = sizes.length;
-    const pages = await readLayout(new Uint8Array(await readFile(join(dir, "document.pdf"))), this.cfg.pdfjsData);
+    const pages = await readLayout(new Uint8Array(await readFile(join(dir, pdf))), this.cfg.pdfjsData);
     if (pages.length !== n) throw new ToolError("The design's PDF changed since it was made; design it again.");
     const { faces, uninstalled } = await this.fontFaces(pages, dir);
     const modes: LayoutMode[] = pages.map(() => "structured"), checks: PageMatch[] = [];
@@ -404,10 +410,10 @@ export class DocumentService {
   }
   view(record: SavedDesign, documentKey: string) {
     return {
-      document_key: documentKey, ...record.kind === "typst" ? { kind: "typst" } : {}, title: designTitle(record), page_count: record.pages, revision: (record.ancestors?.length ?? 0) + 1,
+      document_key: documentKey, ...record.kind ? { kind: record.kind } : {}, title: designTitle(record), page_count: record.pages, revision: (record.ancestors?.length ?? 0) + 1,
       expires_at: new Date(record.expiresAt).toISOString(),
       exports: Object.values(record.exports),
-      saveable_files: SAVE_FILE_KINDS.filter((file) => { const mode = SAVE_FILES[file].mode; return mode ? !!record.exports[mode] : file !== "spec" || record.kind !== "typst"; }),
+      saveable_files: SAVE_FILE_KINDS.filter((file) => { const mode = SAVE_FILES[file].mode; return mode ? !!record.exports[mode] : file === "pdf" || (record.kind !== "pdf" && (file !== "spec" || record.kind !== "typst")); }),
     };
   }
   // What get_document returns besides the view: a Typst design's source, asset names and last comparison.
@@ -420,7 +426,10 @@ export class DocumentService {
   // One rendered page as PNG bytes; pages are numbered from 1.
   async pageImage(record: SavedDesign, page: number): Promise<Buffer> {
     if (!Number.isInteger(page) || page < 1 || page > record.pages) throw new ToolError(`Page ${page} does not exist: this design has ${record.pages} page(s).`);
-    return readFile(join(this.store.dir(record.id), `page-${page}.png`));
+    const file = join(this.store.dir(record.id), `page-${page}.png`);
+    // A form's pages render on first use.
+    if (record.kind === "pdf" && !(await stat(file).catch(() => null))) await this.gate.use(() => this.renderForm(record, [page]));
+    return readFile(file);
   }
   // A design's pages for pagePreview.
   designPages(record: SavedDesign): PageSource {
@@ -430,7 +439,10 @@ export class DocumentService {
       compile: async (page, ppi, out) => {
         const args = ["--pages", String(page), "--format", "png", "--ppi", String(ppi)];
         if (record.kind === "typst") await this.compileTypst(record, args, out);
-        else await this.typst(["compile", "--root", dir, ...args, "document.typ", out], dir);
+        else if (record.kind === "pdf") {
+          await writeFile(join(dir, `zoom-${page}.typ`), pagesTypst(record.view ?? "document.pdf", [page], false), { mode: 0o600 });
+          try { await this.typst(["compile", "--root", dir, "--format", "png", "--ppi", String(ppi), `zoom-${page}.typ`, out], dir); } finally { await rm(join(dir, `zoom-${page}.typ`), { force: true }); }
+        } else await this.typst(["compile", "--root", dir, ...args, "document.typ", out], dir);
       },
     };
   }
@@ -462,7 +474,9 @@ export class DocumentService {
   }
   // Page images as data URLs for the preview card; returned outside the model's view.
   async previews(record: SavedDesign): Promise<string[]> {
-    return Promise.all(Array.from({ length: record.pages }, async (_, i) => `data:image/png;base64,${(await this.pageImage(record, i + 1)).toString("base64")}`));
+    const pages = Array.from({ length: Math.min(record.pages, MAX_PREVIEW_PAGES) }, (_, i) => i + 1);
+    if (record.kind === "pdf") await this.gate.use(() => this.renderForm(record, pages));
+    return Promise.all(pages.map(async (page) => `data:image/png;base64,${(await this.pageImage(record, page)).toString("base64")}`));
   }
   // Copy final deliverables out of the internal job directory. Existing user files
   // are never overwritten; a numbered name is chosen instead. Each saved file and
@@ -471,6 +485,7 @@ export class DocumentService {
     const record = await this.authorize(documentKey);
     if (!isAbsolute(directory)) throw new ToolError("directory must be an absolute folder path");
     if (record.kind === "typst" && files.includes("spec")) throw new ToolError("A Typst design has no spec JSON; save typst for its source. Nothing was saved.");
+    if (record.kind === "pdf" && (files.includes("spec") || files.includes("typst"))) throw new ToolError("A filled form is the form's own PDF: it has no Typst source or spec JSON. Nothing was saved.");
     const missing = files.map((file) => SAVE_FILES[file].mode).find((mode) => mode && !record.exports[mode]);
     if (missing) throw new ToolError(`This design has no ${missing} Word export yet. Call export_docx with mode "${missing}" first; nothing was saved.`);
     if (files.includes("docx_editable") && stale(record, "editable")) throw new ToolError(`This design's editable Word export was made by an earlier version of Doculizer. Call export_docx with mode "editable" again, then save; nothing was saved.`);
@@ -630,7 +645,7 @@ export class DocumentService {
   // what was saved), else the design's job.
   private async baseline(revision: Revision, file: SaveFile): Promise<string | null> {
     const source = file === "typst" && revision.record.kind === "typst" ? join("typst", "document.typ") : SAVE_FILES[file].source;
-    if (file === "spec" && revision.record.kind === "typst") return null;
+    if ((file === "spec" && revision.record.kind === "typst") || (revision.record.kind === "pdf" && (file === "spec" || file === "typst"))) return null;
     const mode = SAVE_FILES[file].mode;
     if (mode && !revision.record.exports[mode]) return null;
     for (const dir of [this.ledger.dir(revision.id), this.store.dir(revision.id)]) if (await stat(join(dir, source)).catch(() => null)) return join(dir, source);
@@ -653,9 +668,11 @@ export class DocumentService {
       // Where text belongs: a structured design's blocks; a Typst design's source lines, found through its PDF's words.
       const design: DiffContext["design"] = record.kind === "typst"
         ? { kind: "typst", source: await readFile((await this.baseline(revision, "typst"))!, "utf8"), pages: await pages(new Uint8Array(await readFile((await this.baseline(revision, "pdf"))!))) }
+        : record.kind === "pdf" ? await this.formDiffDesign(record, (await this.baseline(revision, "pdf"))!)
         : { kind: "document", spec: record.spec, positions: record.positions };
-      const locate = design.kind === "typst" ? typstLocator(design) : blockLocator(design), ctx: DiffContext = { design, images };
-      if (file === "pdf") diff = pdfChanges(design.kind === "typst" ? design.pages : await pages(new Uint8Array(await readFile(base))), await pages(new Uint8Array(bytes)), locate, design.kind === "document" ? design.spec : null);
+      const locate = design.kind === "typst" ? typstLocator(design) : design.kind === "form" ? formLocator(design) : blockLocator(design), ctx: DiffContext = { design, images };
+      if (file === "pdf" && design.kind === "form") diff = formChanges(design, await pages(new Uint8Array(bytes)), await this.pdfFields(new Uint8Array(bytes)));
+      else if (file === "pdf") diff = pdfChanges(design.kind === "typst" ? design.pages : await pages(new Uint8Array(await readFile(base))), await pages(new Uint8Array(bytes)), locate, design.kind === "document" ? design.spec : null);
       else {
         const edited = native ?? await this.native(bytes, "docx", work), original = await this.native(await readFile(base), "docx", work);
         diff = file === "docx_editable" && design.kind === "document" ? wordDocumentChanges(original, edited, { design, images }) : wordCopyChanges(original, edited, locate, ctx);
@@ -678,6 +695,114 @@ export class DocumentService {
     }
     return diff;
   }
+  // ---------------------------------------------------------------------------
+  // Forms: the user's own PDF filled in, kept as a design of kind "pdf".
+  //
+  // check_form_boxes: the entries for a form without fields, checked against the
+  // file's real pages; every problem at once. preview_page adds that page's image
+  // with the entry boxes outlined in red and the label boxes in blue.
+  async checkFormBoxes(input: unknown): Promise<{ result: Record<string, unknown>; png?: Buffer }> {
+    const { source_key, fields, preview_page } = checkFormBoxesSchema.parse(input);
+    const record = await this.store.authorizeSource(source_key);
+    if (preview_page !== undefined && preview_page > record.pages) throw new ToolError(`Page ${preview_page} does not exist: this file has ${record.pages} page(s).`);
+    return this.gate.use(async () => {
+      const sizes = await this.sources.pageSizes(record), fonts = await EntryFonts.open(await PDFDocument.create(), await this.unicodeFont());
+      const { errors, entries, system } = await checkLayout(fields, sizes, fonts);
+      const result = { valid: !errors.length, coordinate_system: system, entries: fields.form_fields.length, with_text: entries.length, errors: errors.slice(0, MAX_LISTED_ERRORS), ...errors.length > MAX_LISTED_ERRORS ? { more_errors: errors.length - MAX_LISTED_ERRORS } : {} };
+      if (preview_page === undefined) return { result };
+      await this.sources.renderPages(record, [preview_page]);
+      const image = PNG.sync.read(await readFile(join(this.store.dir(record.id), `page-${preview_page}.png`))), size = sizes[preview_page - 1]!;
+      const declared = fields.pages.find((p) => p.page_number === preview_page);
+      const kx = image.width / (declared?.image_width ?? size.width), ky = image.height / (declared?.image_height ?? size.height);
+      const box = (b: [number, number, number, number], color: [number, number, number]) => ({ x: b[0] * kx, y: b[1] * ky, width: (b[2] - b[0]) * kx, height: (b[3] - b[1]) * ky, color });
+      const rects = fields.form_fields.filter((f) => f.page_number === preview_page).flatMap((f) => [...f.label_bounding_box ? [box(f.label_bounding_box, [0, 0, 255])] : [], box(f.entry_bounding_box, [255, 0, 0])]);
+      return { result: { ...result, preview: { page: preview_page, page_width: image.width, page_height: image.height, outlined: rects.length } }, png: PNG.sync.write(outline(image, rects)) };
+    });
+  }
+  // fill_form: values set in the form's own fields with pdf-lib, every value
+  // checked first; the filled PDF becomes a new design.
+  async fillForm(input: unknown) {
+    const { source_key, values, flatten, title, revises, replaces } = fillFormSchema.parse(input);
+    const source = await this.formSource(source_key), previous = await this.predecessor({ revises, replaces });
+    return this.gate.use(async () => {
+      const fields = await this.sources.formFields(source);
+      if (!fields.some((f) => f.type !== "button" && f.type !== "signature")) throw new ToolError("This PDF has no fillable fields. Read it with read_source mode form_structure and write the entries with annotate_form (see reference/forms.md).");
+      const doc = await editablePdf(await readFile(join(this.store.dir(source.id), source.source.pdf))), fonts = await EntryFonts.open(doc, await this.unicodeFont());
+      const errors = await checkValues(fields, values, fonts);
+      if (errors.length) throw new ToolError(`The values have ${errors.length} problem(s); nothing was written. Fix them all, then call fill_form again:\n${listed(errors)}`);
+      const notes = await fillFields(doc, fields, values, fonts);
+      if (flatten) flattenFields(doc);
+      const made = await this.formDesign(title ?? `${fileStem(source.source.name.replace(/\.pdf$/i, ""))} (filled)`, { tool: "fill_form", source: source.source.name, values, flatten }, await doc.save({ updateFieldAppearances: false }), previous);
+      const missing = unfilledRequired(fields, values);
+      return { ...made, filled: values.length, ...missing.length ? { unfilled_required: missing.slice(0, 200) } : {}, notes };
+    });
+  }
+  // annotate_form: the entries' text drawn onto the pages of a form without
+  // fields, after the same check as check_form_boxes.
+  async annotateForm(input: unknown) {
+    const { source_key, fields, title, revises, replaces } = annotateFormSchema.parse(input);
+    const source = await this.formSource(source_key), previous = await this.predecessor({ revises, replaces });
+    return this.gate.use(async () => {
+      const doc = await editablePdf(await readFile(join(this.store.dir(source.id), source.source.pdf))), fonts = await EntryFonts.open(doc, await this.unicodeFont());
+      const { errors, entries } = await checkLayout(fields, await this.sources.pageSizes(source), fonts);
+      if (errors.length) throw new ToolError(`check_form_boxes finds ${errors.length} problem(s) in these entries; nothing was written. Fix them all, then call annotate_form again:\n${listed(errors)}`);
+      if (!entries.length) throw new ToolError("No entry has text to write: give entry_text.text for the entries to fill in.");
+      await drawEntries(doc, entries, fonts);
+      const placed = entries.map((e) => ({ index: e.index, page: e.page, box: e.box }));
+      const made = await this.formDesign(title ?? `${fileStem(source.source.name.replace(/\.pdf$/i, ""))} (filled)`, { tool: "annotate_form", source: source.source.name, fields, entries: placed }, await doc.save(), previous);
+      const fillable = (await this.sources.formFields(source)).filter((f) => f.type !== "button" && f.type !== "signature").length;
+      return { ...made, written: entries.map((e) => ({ index: e.index, page: e.page, box_pt: e.box, lines: e.lines.length, font_size: e.size, ...e.font === "unicode" ? { font: "Noto Sans" } : {} })),
+        notes: fillable ? [`This PDF also has ${fillable} fillable field(s): fill those with fill_form instead, so they stay fillable.`] : [] };
+    });
+  }
+  private async formSource(key: string) {
+    const source = await this.store.authorizeSource(key);
+    if (source.source.kind !== "pdf") throw new ToolError(`This is a ${source.source.kind} file. Forms are filled in their own PDF: ask the user for the form as a PDF (a Word form is filled in Word).`);
+    return source;
+  }
+  // The filled PDF as a new design: its view copy for previews, its page sizes,
+  // page 1 rendered for the reply. The caller holds a renderer slot.
+  private async formDesign(title: string, form: FormMade, pdf: Uint8Array, previous: Awaited<ReturnType<DocumentService["predecessor"]>>) {
+    const { record, documentKey } = await this.store.createPdf(title, form), dir = this.store.dir(record.id);
+    try {
+      await writeFile(join(dir, "document.pdf"), pdf, { mode: 0o600 });
+      await this.formView(record);
+      const doc = await loadPdf(new Uint8Array(pdf), this.cfg.pdfjsData);
+      try { for (let n = 1; n <= doc.numPages; n++) { const page = await doc.getPage(n); try { const size = pageInfo(page); record.sizes.push([size.width_pt, size.height_pt]); } finally { page.cleanup(); } } }
+      finally { await doc.loadingTask.destroy(); }
+      record.pages = record.sizes.length;
+      record.ancestors = await this.lineage(previous);
+      await this.renderForm(record, [1]);
+      await this.store.save(record);
+    } catch (e) { await rm(dir, { recursive: true, force: true }); throw e; }
+    return { record, documentKey, replaced: await this.discard(previous) };
+  }
+  // A form design's view copy: its fields' and annotations' appearances drawn
+  // into the page content, which Typst renders (Typst draws no annotations).
+  private async formView(record: SavedPdf) {
+    const dir = this.store.dir(record.id), view = await viewCopy(new Uint8Array(await readFile(join(dir, "document.pdf"))));
+    if (view) await writeFile(join(dir, "view.pdf"), view, { mode: 0o600 });
+    record.view = view ? "view.pdf" : null;
+  }
+  // Render a form design's missing pages. The caller holds a renderer slot.
+  private renderForm(record: SavedPdf, pages: number[]) {
+    return renderPdfPages((args, cwd) => this.typst(args, cwd), this.store.dir(record.id), record.view ?? "document.pdf", pages, this.cfg.dpi);
+  }
+  private async pdfFields(bytes: Uint8Array): Promise<FormField[]> {
+    const doc = await loadPdf(bytes.slice(), this.cfg.pdfjsData); // pdf.js takes over the buffer it reads
+    try { return await formFields(doc); } finally { await doc.loadingTask.destroy(); }
+  }
+  // What check_user_edits compares a form's delivered PDF with.
+  private async formDiffDesign(record: SavedPdf, pdf: string): Promise<DiffContext["design"]> {
+    const bytes = new Uint8Array(await readFile(pdf)), boxes = record.form.tool === "annotate_form" ? record.form.entries : [];
+    return { kind: "form", pages: await readPdfPages(bytes.slice(), this.cfg.pdfjsData, MAX_PDF_PAGES), fields: await this.pdfFields(bytes), entries: boxes.map((e) => ({ index: e.index, page: e.page, box: { x: e.box[0], y: e.box[1], width: e.box[2] - e.box[0], height: e.box[3] - e.box[1] } })) };
+  }
+  // The bundled Noto Sans, for text Helvetica can't write.
+  private async unicodeFont(): Promise<Uint8Array | null> {
+    for (const dir of this.cfg.fontPaths) { try { return new Uint8Array(await readFile(join(dir, "NotoSans-Regular.ttf"))); } catch { /* not in this folder */ } }
+    return null;
+  }
+
   // Whether a later design names this one as an earlier revision.
   private async superseded(id: string) {
     if ((await this.store.designs()).some((d) => d.ancestors?.includes(id))) return true;
@@ -685,10 +810,10 @@ export class DocumentService {
     return false;
   }
 }
-const designTitle = (record: SavedDesign) => record.kind === "typst" ? record.title : record.spec.title;
+const designTitle = (record: SavedDesign) => record.kind === undefined ? record.spec.title : record.title;
 // A structured design's editable export made before its paragraphs carried
 // bookmarks: edits to it could not be mapped exactly, so it is made again.
-const stale = (record: SavedDesign, mode: "visual" | "editable") => mode === "editable" && record.kind !== "typst" && !record.exports.editable?.bookmarks;
+const stale = (record: SavedDesign, mode: "visual" | "editable") => mode === "editable" && record.kind === undefined && !record.exports.editable?.bookmarks;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024, MAX_TOTAL_IMAGE_BYTES = 60 * 1024 * 1024;
 // A design remembers this many earlier revisions.
 const MAX_ANCESTORS = 50;
@@ -704,6 +829,11 @@ interface CheckedFile {
 // Zoomed previews stay bounded: one rendered page at most 576 ppi (128 MB of
 // pixels for A4) and a returned image at most 2000 pixels per side.
 const MAX_ZOOM_PPI = 576, MAX_ZOOM_SIDE = 2000;
+// The preview card shows at most this many pages (a filled form may be long).
+const MAX_PREVIEW_PAGES = 50;
+// Problems listed in one form error, then a count of the rest.
+const MAX_LISTED_ERRORS = 100;
+const listed = (errors: string[]) => `- ${errors.slice(0, MAX_LISTED_ERRORS).join("\n- ")}${errors.length > MAX_LISTED_ERRORS ? `\n- …and ${errors.length - MAX_LISTED_ERRORS} more` : ""}`;
 // An editable copy's pages are checked with the recreation check's default tolerance, in pixels at 144 DPI.
 const COPY_TOLERANCE = 3;
 // Identify an image by its content; the file name's extension is not trusted.

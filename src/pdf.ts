@@ -167,7 +167,8 @@ export async function pageGraphics(page: Page, metrics = false): Promise<Graphic
   const vp = viewport(page).transform as Matrix, operators = await page.getOperatorList();
   const glyphs: Glyph[] = [], shapes: Shape[] = [], segments: Segment[] = [], images: PlacedImage[] = [], fonts: Record<string, FontInfo> = {};
   const stack: State[] = [];
-  let s: State = { ctm: IDENTITY, fill: "#000000", stroke: "#000000", lineWidth: 1, dash: [], fillAlpha: 1, strokeAlpha: 1, fontName: "", fontSize: 0, direction: 1, charSpacing: 0, wordSpacing: 0, hScale: 1, leading: 0, rise: 0, mode: 0, tm: IDENTITY, x: 0, y: 0, lineX: 0, lineY: 0 };
+  const initial = (ctm: Matrix): State => ({ ctm, fill: "#000000", stroke: "#000000", lineWidth: 1, dash: [], fillAlpha: 1, strokeAlpha: 1, fontName: "", fontSize: 0, direction: 1, charSpacing: 0, wordSpacing: 0, hScale: 1, leading: 0, rise: 0, mode: 0, tm: IDENTITY, x: 0, y: 0, lineX: 0, lineY: 0 });
+  let s = initial(IDENTITY);
   const moveText = (x: number, y: number) => { s.x = s.lineX += x; s.y = s.lineY += y; };
   const unitSquare = (m: Matrix) => box([at(m, 0, 0), at(m, 1, 0), at(m, 0, 1), at(m, 1, 1)]);
   const place = (ref: unknown, mask: boolean, m = mul(s.ctm, vp)) => images.push({ ...unitSquare(m), ref, mask: mask ? s.fill ?? "#000000" : null });
@@ -178,6 +179,10 @@ export async function pageGraphics(page: Page, metrics = false): Promise<Graphic
       case OPS.restore: case OPS.paintFormXObjectEnd: s = stack.pop() ?? s; break;
       case OPS.paintFormXObjectBegin: stack.push({ ...s }); if (list(args[0])?.length === 6) s.ctm = mul(list(args[0])!, s.ctm); break;
       case OPS.transform: s.ctm = mul(args as number[], s.ctm); break;
+      // An annotation's appearance (a filled-in field, a stamp) starts from the
+      // page's default state, mapped onto its rectangle: its matrix, then the fit.
+      case OPS.beginAnnotation: stack.push({ ...s }); s = initial(mul(list(args[3]) ?? IDENTITY, list(args[2]) ?? IDENTITY)); break;
+      case OPS.endAnnotation: s = stack.pop() ?? s; break;
       case OPS.setFillRGBColor: s.fill = color(args); break;
       case OPS.setStrokeRGBColor: s.stroke = color(args); break;
       case OPS.setFillColorN: s.fill = "pattern"; break;

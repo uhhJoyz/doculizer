@@ -7,31 +7,34 @@
 // boxes, tables, shapes and pictures by page for a Typst design's copy. Comments
 // and tracked changes are proposals, kept apart from the edits. PDFs are compared
 // by their words, read with pdf.js, and their annotations; saved Typst sources and
-// specs line by line and block by block. Everything read from the files is
-// untrusted data.
+// specs line by line and block by block; a filled form by its fields' values and
+// the text written on it. Everything read from the files is untrusted data.
 import { createHash } from "node:crypto";
 import { documentSchema, plain, resolvePalette, spans, wrappedBlocks, type Block, type DocumentSpec, type RichText } from "./model.js";
 import { ANCHOR } from "./wordcraft.js";
 import { loadPdf, pageAnnotations, pageGraphics, pageInfo, styleWords, type Annotation, type Word } from "./pdf.js";
 import { ToolError } from "./process.js";
 import type { BlockStart } from "./store.js";
+import type { FormField } from "./forms.js";
 
 export interface Box { x: number; y: number; width: number; height: number }
 // A place in the canonical source. Structured designs: the block (and list item,
 // table row and column, or span) or a part of the document; an insertion follows
 // `after` ("start": before everything). Typst designs and PDFs: the page and the
 // rectangle (points, origin top left) and the Typst source lines that most likely
-// place that text.
+// place that text. Forms: the field, or the entry written there (an index into
+// annotate_form's form_fields).
 export interface Where {
   part?: "title" | "subtitle" | "header" | "footer" | "caption" | "callout_title" | "attribution";
   block?: number; last_block?: number; item?: number; row?: number; column?: number; span?: number;
   after?: Where | "start";
   page?: number; box?: Box; line?: number;
   typst?: { line: number; code: string }[];
+  field?: string; entry?: number;
 }
 export interface Change {
   type: "inserted" | "deleted" | "changed" | "moved";
-  what: "text" | "formatting" | "style" | "list" | "alignment" | "table" | "row" | "column" | "cell" | "image" | "shape" | "text_box" | "page" | "page_setup" | "page_numbers" | "typst" | "block";
+  what: "text" | "formatting" | "style" | "list" | "alignment" | "table" | "row" | "column" | "cell" | "image" | "shape" | "text_box" | "page" | "page_setup" | "page_numbers" | "typst" | "block" | "field";
   where: Where;
   before?: string; after?: string;
   edits?: { before: string; after: string }[]; // word-level, within a changed text
@@ -44,9 +47,11 @@ export interface AddedAnnotation { page: number; type: string; box: Box; content
 export interface FileDiff { changes: Change[]; comments: Comment[]; tracked_changes: Tracked[]; annotations: AddedAnnotation[]; notes: string[] }
 // An image the user added, kept so the agent can place it: written to the image folder by the caller.
 export interface NewImage { name: string; bytes: Buffer }
-export interface DiffContext { design: StructuredDesign | TypstDesign; images: NewImage[] }
+export interface DiffContext { design: StructuredDesign | TypstDesign | FormDesign; images: NewImage[] }
 export interface StructuredDesign { kind: "document"; spec: DocumentSpec; positions?: BlockStart[] }
 export interface TypstDesign { kind: "typst"; source: string; pages: PdfPage[] }
+// A filled form: the PDF as delivered, its fields, and the entries annotate_form wrote (displayed points).
+export interface FormDesign { kind: "form"; pages: PdfPage[]; fields: FormField[]; entries: { index: number; page: number; box: Box }[] }
 
 export const MAX_CHANGES = 1000;
 const MAX_TEXT = 2000, MAX_EDITS = 20, MAX_CELLS = 4_000_000;
@@ -839,6 +844,40 @@ export function typstLocator(design: TypstDesign): Locator {
     if (best.length) where.typst = best.map(([line]) => ({ line, code: clip(lines[line - 1]!.trim(), 200) }));
     return where;
   };
+}
+
+// Where a change on a form's page belongs: the entry written there, if any.
+export function formLocator(design: FormDesign): Locator {
+  const overlaps = (a: Box, b: Box) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+  return (page, box) => {
+    const entry = design.entries.find((e) => e.page === page && overlaps(e.box, box));
+    return { page, box: rect(box), ...entry ? { entry: entry.index } : {} };
+  };
+}
+// The user's edits to a delivered form: field values changed in a viewer, then
+// the words on its pages outside the fields (a field's value is drawn by its
+// widget and already reported as the field), and added annotations. Only field
+// values and annotate_form's entries can be revised; the form's own text is the
+// original's.
+export function formChanges(design: FormDesign, editPages: PdfPage[], editFields: FormField[]): FileDiff {
+  const value = (v: FormField["value"]) => Array.isArray(v) ? v.join(", ") : v ?? "";
+  const edited = new Map(editFields.map((f) => [f.field_id, f])), changes: Change[] = [];
+  const at = (f: FormField): Where => { const box = f.box ?? f.radio_options?.[0]?.box; return { page: f.page, field: f.field_id, ...box ? { box: rect(box) } : {} }; };
+  for (const f of design.fields) {
+    const e = edited.get(f.field_id);
+    if (!e) changes.push({ type: "deleted", what: "field", where: at(f), before: clip(value(f.value)), representable: false, reason: "The form's fields come from the original PDF." });
+    else if (value(e.value) !== value(f.value)) changes.push({ type: "changed", what: "field", where: at(f), before: clip(value(f.value)), after: clip(value(e.value)), detail: { type: f.type }, representable: f.type !== "signature" && f.type !== "button", ...f.type === "signature" ? { reason: "The user signed it; Doculizer never signs. A new fill would remove the signature." } : {} });
+  }
+  for (const e of editFields) if (!design.fields.some((f) => f.field_id === e.field_id)) changes.push({ type: "inserted", what: "field", where: at(e), after: clip(value(e.value)), representable: false, reason: "The form's fields come from the original PDF." });
+  const boxes = (fields: FormField[], page: number) => fields.flatMap((f) => [...f.box && f.page === page ? [f.box] : [], ...f.radio_options?.filter((o) => o.page === page).map((o) => o.box) ?? []]);
+  const outside = (pages: PdfPage[], fields: FormField[]) => pages.map((p, i) => {
+    const widgets = [...boxes(design.fields, i + 1), ...boxes(fields, i + 1)];
+    return { ...p, words: p.words.filter((w) => !widgets.some((b) => w.x + w.width / 2 >= b.x && w.x + w.width / 2 <= b.x + b.width && w.y + w.height / 2 >= b.y && w.y + w.height / 2 <= b.y + b.height)) };
+  });
+  const text = pdfChanges(outside(design.pages, design.fields), outside(editPages, editFields), formLocator(design), null);
+  for (const c of text.changes) if ((c.what === "text" || c.what === "formatting") && c.where.entry === undefined) Object.assign(c, { representable: false, reason: "This is the form's own printed text, which comes from the original PDF; only field values and the entries Doculizer wrote can change." });
+  for (const c of text.changes) if (c.what === "page" || c.what === "page_setup") Object.assign(c, { representable: false, reason: "A form keeps the original PDF's pages." });
+  return { ...text, changes: [...changes, ...text.changes].slice(0, MAX_CHANGES) };
 }
 
 // ---------------------------------------------------------------------------
