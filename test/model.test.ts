@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { documentSchema, dimensions, resolvePalette, wrappedBlocks, wrapSide, type Block } from "../src/model.js";
+import { documentFonts, documentSchema, dimensions, headingFonts, invertedColors, resolvePalette, wrappedBlocks, wrapSide, type Block } from "../src/model.js";
 import { imageLayout, makeTypst, quote } from "../src/typst.js";
 import { editableDocument, type NativePara, type NativeTable } from "../src/wordcraft.js";
 import { sample } from "./helpers.js";
@@ -148,6 +148,54 @@ test("wrapped images: wrap values, width bounds, auto wrap, heading-led runs, me
   assert.deepEqual(step.runs.slice(0, 3).map((r) => r.len), [6, 6, 3]);
   assert.deepEqual(step.objects![4], square("image-4.png", 73.1, "Step icon"));
   assert.equal((body[13] as NativePara).objects![2]!.float, undefined, "a full-width auto image is inline");
+});
+
+test("heading fonts: each level falls back to the one above, single-weight families stay regular, Typst and Word agree", () => {
+  const d = sample();
+  assert.deepEqual(headingFonts(d), { title: "Noto Sans", 1: "Noto Sans", 2: "Noto Sans", 3: "Noto Sans" });
+  const spec = documentSchema.parse({ ...d, typography: { font: "Lora", heading_fonts: { title: "Abril Fatface", h1: "Montserrat", h3: "Lora" } }, blocks: [{ type: "heading", level: 2, text: "Two" }] });
+  assert.deepEqual(headingFonts(spec), { title: "Abril Fatface", 1: "Montserrat", 2: "Montserrat", 3: "Lora" });
+  assert.deepEqual(documentFonts(spec).sort(), ["Abril Fatface", "Lora", "Montserrat"]);
+  assert.equal(documentSchema.safeParse({ ...d, typography: { ...d.typography, heading_fonts: { h4: "Lora" } } }).success, false);
+  assert.equal(documentSchema.safeParse({ ...d, typography: { ...d.typography, heading_fonts: { h1: 'x"); read("y' } } }).success, false);
+  const typ = makeTypst(spec);
+  assert.ok(typ.includes('#show heading.where(level: 1): set text(font: "Montserrat", size: 18.15pt, weight: "bold", fill: rgb("#163B50"))'), typ);
+  assert.ok(typ.includes('#show heading.where(level: 3): set text(font: "Lora", size: 12.1pt, weight: "bold", fill: rgb("#087E8B"))'), typ);
+  assert.ok(typ.includes('text(font: "Abril Fatface", size: 27.5pt, weight: "regular", fill: rgb("#163B50"), "Project brief")'), "Abril Fatface has no bold face");
+  const styles = (editableDocument(spec).styles!.styles as { id: string; chr: Record<string, unknown> }[]);
+  const chr = (id: string) => styles.find((s) => s.id === id)!.chr;
+  assert.deepEqual([chr("Title").font, chr("Title").bold, chr("Heading1").font, chr("Heading2").font, chr("Heading2").bold, chr("Heading3").font], ["Abril Fatface", false, "Montserrat", "Montserrat", true, undefined], "a heading in the body font inherits it");
+  assert.deepEqual([editableDocument(spec).settings.majorFont, editableDocument(spec).settings.minorFont], ["Montserrat", "Lora"]);
+});
+test("inverted callouts swap the page's lightness; span colors give way to the block's text color", () => {
+  const p = resolvePalette(sample());
+  assert.deepEqual(invertedColors(p), { fill: "#163B50", ink: "#FFFFFF" });
+  assert.deepEqual(invertedColors({ ...p, primary: "#EEEEEE" }), { fill: "#172B36", ink: "#FFFFFF" }, "a primary too close to the background gives way to the text color");
+  assert.deepEqual(invertedColors({ ...p, primary: "#9AD0FF", text: "#F0F0F0", background: "#000000" }), { fill: "#9AD0FF", ink: "#000000" }, "light on a dark page");
+  const text = [{ text: "Stop ", bold: true, color: "accent" }, { text: "here", link: "https://example.com" }];
+  const spec = documentSchema.parse({ ...sample(), blocks: [{ type: "callout", inverted: true, title: "Before you start", text }, { type: "callout", text }] });
+  const typ = makeTypst(spec);
+  assert.ok(typ.includes('#block(width: 100%, inset: 12pt, fill: rgb("#163B50"), { set text(fill: rgb("#FFFFFF")); show link: set text(fill: rgb("#FFFFFF")); show link: underline; text(weight: "bold", size: 12.65pt, "Before you start"); parbreak(); strong(text("Stop ")) + link("https://example.com", text("here")) })'), typ);
+  assert.ok(typ.includes('text(fill: rgb("#087E8B"), strong(text("Stop ")))'), "a standard callout keeps span colors");
+  const [, inverted, , standard] = editableDocument(spec).body as NativeTable[];
+  const cell = inverted!.rows[0]!.cells[0]!, [title, body] = cell.blocks as NativePara[];
+  assert.deepEqual(cell.props, { span: 1, shading: "#163B50" });
+  assert.deepEqual([title!.runs[1]!.props, body!.runs[1]!.props, body!.runs[2]!.props], [{ bold: true, size: 11 * 1.15, color: "#FFFFFF" }, { color: "#FFFFFF", bold: true }, { color: "#FFFFFF", link: "https://example.com", underline: "single" }]);
+  assert.equal(standard!.rows[0]!.cells[0]!.props.shading, "#EAF4F5");
+});
+test("corners: square by default; rounded gives callouts, tables and images one radius in Typst", () => {
+  assert.equal(sample().corners, "square");
+  assert.equal(documentSchema.safeParse({ ...sample(), corners: "pill" }).success, false);
+  const blocks = [{ type: "callout", text: "c" }, { type: "callout", inverted: true, text: "i" }, { type: "table", headers: ["a"], rows: [["b"]] }, { type: "divider" }, { type: "image", path: "/a.png", alt: "A", width_pct: 40, wrap: "none" }, { type: "image", path: "/b.png", alt: "B", width_pct: 30 }, { type: "paragraph", text: "beside" }];
+  const square = makeTypst(documentSchema.parse({ ...sample(), blocks }), ["a.png", "b.png"]);
+  assert.ok(!square.includes("radius"), "square designs have no radius");
+  const rounded = makeTypst(documentSchema.parse({ ...sample(), corners: "rounded", blocks }), ["a.png", "b.png"]);
+  assert.ok(rounded.includes('#block(width: 100%, inset: 10pt, radius: 8pt, fill: rgb("#EAF4F5"), stroke: (left: 3pt + rgb("#087E8B"))'), rounded);
+  assert.ok(rounded.includes('#block(width: 100%, inset: 12pt, radius: 8pt, fill: rgb("#163B50")'));
+  assert.ok(rounded.includes('#block(width: 100%, radius: 8pt, clip: true, stroke: 0.5pt + rgb("#BCD4D9"), table(columns: (1fr,), inset: 7pt, stroke: (x, y) => (left: if x > 0 { 0.5pt + rgb("#BCD4D9") }, top: if y > 0 { 0.5pt + rgb("#BCD4D9") })'), "the block draws the outer border and clips the header to its corners");
+  assert.ok(rounded.includes('#line(length: 100%, stroke: (paint: rgb("#BCD4D9"), thickness: 0.6pt, cap: "round"))'));
+  assert.ok(rounded.includes('align(center, { block(width: 40%, radius: 8pt, clip: true, image("a.png", width: 100%, alt: "A")) })'), rounded);
+  assert.ok(rounded.includes('#doculizer-wrap(5, 30, block(width: 100%, radius: 8pt, clip: true, image("b.png", width: 100%, alt: "B")), none, none,'), "wrapped images too");
 });
 
 test("image_layout: sizes and sides, blank bands with suggested widths, narrow unwrapped images and wide strips", () => {

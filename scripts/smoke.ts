@@ -55,15 +55,16 @@ try {
   for (const dir of ["standard_fonts", "cmaps", "wasm", "iccs"]) check((await stat(join(plugin, "pdfjs", dir))).isDirectory(), `pdf.js data ${dir} missing`);
   for (const file of ["eng.traineddata.gz", "tesseract-core-simd-lstm.wasm", "tesseract-core-lstm.wasm"]) check((await stat(join(plugin, "tesseract", file))).isFile(), `OCR data ${file} missing`);
   check((await stat(join(plugin, "server", "ocr-worker.mjs"))).isFile(), "OCR worker missing");
-  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md", "user-edits.md", "forms.md", "security-and-repair.md", "troubleshooting.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
+  for (const file of ["images.md", "typography-and-style.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md", "user-edits.md", "forms.md", "security-and-repair.md", "troubleshooting.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
   check(["draw_shape", "export", "render_preview"].every((t) => artTools.includes(t)), `VectorCraft tools missing: ${artTools}`);
   step(`connected; ${tools.length} Doculizer tools, ${artTools.length} VectorCraft tools`);
   check((await call(docs, "get_preferences")).structuredContent.status === "not_configured", "fresh data dir should be unconfigured");
   const options = (await call(docs, "get_design_options")).structuredContent;
-  check(options.fonts.includes("Noto Sans"), `bundled Noto Sans not found; fonts: ${options.fonts}`);
+  const families = (options.fonts as { family: string }[]).map((f) => f.family);
+  check(["Noto Sans", "Montserrat", "DM Serif Display", "Lora"].every((f) => families.includes(f)) && families.length === 20, `bundled fonts missing; fonts: ${families}`);
   const folders = JSON.parse(text(await call(art, "agent_folders"))) as { write_folder: string };
   check(resolve(folders.write_folder) === resolve(options.image_folder), `VectorCraft writes ${folders.write_folder}, Doculizer reads ${options.image_folder}`);
-  step("design options: Noto Sans available; VectorCraft confined to the image folder");
+  step(`design options: ${families.length} bundled fonts available; VectorCraft confined to the image folder`);
 
   await call(art, "command_run", { id: "file.new", params: { width: 400, height: 160 } });
   await call(art, "draw_shape", { shape: "rectangle", x: 0, y: 0, width: 400, height: 160, fill: "#EAF4F5" });
@@ -81,7 +82,9 @@ try {
   const formula = { type: "paragraph", text: [{ text: "Air quality target: CO" }, { text: "2", script: "sub" }, { text: " below 800 ppm, 10" }, { text: "3", script: "super" }, { text: " visitors a day." }] };
   // The formula and the proposal's first paragraph wrap beside the second copy (the bundled meander package).
   const wrapped = { type: "image", path: banner, alt: "Library mark beside the summary", width_pct: 30, wrap: "left" };
-  const document = { ...proposal, blocks: [proposal.blocks[0], { type: "image", path: banner, alt: "Library banner", caption: "Drawn in VectorCraft", width_pct: 50 }, wrapped, formula, ...proposal.blocks.slice(1)] };
+  // Bundled heading fonts, rounded corners and an inverted callout, embedded in the Word file below.
+  const document = { ...proposal, typography: { font: "Noto Sans", heading_fonts: { title: "DM Serif Display", h1: "Montserrat" } }, corners: "rounded",
+    blocks: [proposal.blocks[0], { type: "image", path: banner, alt: "Library banner", caption: "Drawn in VectorCraft", width_pct: 50 }, wrapped, formula, { type: "callout", inverted: true, title: "Vote by 1 December", text: "Every household gets one vote." }, ...proposal.blocks.slice(1)] };
   const designed = await call(docs, "design_document", { document });
   const key = designed.structuredContent.document_key as string, pages = designed.structuredContent.page_count as number;
   check(pages >= 2, "proposal should be at least two pages");
@@ -106,6 +109,8 @@ try {
   const xml = strFromU8(editable["word/document.xml"]!);
   check(xml.includes('<w:vertAlign w:val="subscript"/>') && xml.includes('<w:vertAlign w:val="superscript"/>'), "editable DOCX should keep subscript and superscript");
   check(/<wp:anchor [^>]*>(?:(?!<\/wp:anchor>).)*<wp:wrapSquare wrapText="right"\/>/s.test(xml), "editable DOCX should wrap text around the anchored image");
+  const fontTable = strFromU8(editable["word/fontTable.xml"]!), embedded = [...fontTable.matchAll(/<w:font w:name="([^"]+)"><w:embedRegular /g)].map((m) => m[1]);
+  check(["DM Serif Display", "Montserrat", "Noto Sans"].every((f) => embedded.includes(f)) && Object.keys(editable).filter((k) => k.endsWith(".odttf")).length >= 6, `editable DOCX should embed its bundled fonts: ${fontTable}`);
   const again = (await call(docs, "save_files", { document_key: key, files: ["pdf"] })).structuredContent.saved[0].path as string;
   check(again !== saved[0]!.path && again.includes("(2)"), `second save should not overwrite: ${again}`);
   step(`saved: ${saved.map((s) => s.path).join(", ")}`);
@@ -128,12 +133,14 @@ try {
   const sourcePage = await call(docs, "get_page_preview", { source_key: pdfSource!.source_key, page: 1, region: { x: 0, y: 0, width: 400, height: 200 }, scale: 2 });
   check(sourcePage.structuredContent.page_count === pages && sourcePage.content.some((c) => c.type === "image"), "source page preview missing");
   const csv = (await call(docs, "save_tables", { source_key: pdfSource!.source_key })).structuredContent.saved as { path: string }[];
-  check(csv.length === 1 && (await readFile(csv[0]!.path, "utf8")).startsWith("Workstream,Allocation,Timing\r\n"), `save_tables: ${JSON.stringify(csv)}`);
+  // The budget table breaks across pages 1 and 2: one CSV per page, each with the repeated header.
+  const tables = await Promise.all(csv.map((c) => readFile(c.path, "utf8")));
+  check(tables.length === 2 && tables.every((t) => t.startsWith("Workstream,Allocation,Timing\r\n")) && tables.join("").includes("Furniture & shelving") && tables.join("").includes("Access & signage"), `save_tables: ${JSON.stringify(csv)}`);
   step(`opened the saved PDF and Word files as sources; read text, words, tables and structure; previewed a source page; saved a table as CSV`);
   // The user's own edit to the delivered Word file, with the bundled WordCraft: found and mapped to its block.
   const unchanged = (await call(docs, "check_user_edits", { document_key: key })).structuredContent;
   check(unchanged.checked === 4 && unchanged.modified === 0, `check_user_edits before editing: ${JSON.stringify(unchanged)}`);
-  const budget = 5 + 3; // the proposal's "Illustrative budget" heading, after the three blocks added above
+  const budget = 5 + 4; // the proposal's "Illustrative budget" heading, after the four blocks added above
   execFileSync(join(plugin, "tools", `wordcraft-cli${process.platform === "win32" ? ".exe" : ""}`), ["run", "--file", wordPath, "--cmd", 'select.text={"text":"Illustrative"}', "--cmd", 'text.insert={"text":"Indicative"}', "--save", wordPath], { env: { ...process.env, WORDCRAFT_NO_PREFS: "1" }, stdio: "pipe" });
   const edits = (await call(docs, "check_user_edits", { document_key: key })).structuredContent;
   const change = edits.files.find((f: { file: string }) => f.file === "docx_editable")?.changes?.[0];
@@ -168,16 +175,15 @@ try {
   check(/All 2 pages checked/.test(recreatedVisual.verification), recreatedVisual.verification);
   step("design_typst: recreated a Typst PDF page for page and turned a page, both passing the comparison; a wrong word failed; sandbox refused /etc/passwd and package downloads; visual Word export of a portrait and landscape recreation");
   // The recreation's editable Word copy: placed text boxes and a Word table, each
-  // page checked. WordCraft sees only installed fonts, so without Noto Sans
-  // installed the pages are reported as differing instead, laid out line by line
-  // (text boxes, no Word table).
+  // page checked. Its Noto Sans is embedded, so WordCraft's check draws it even
+  // where it isn't installed.
   const copy = (await call(docs, "export_docx", { document_key: recreated.structuredContent.document_key, mode: "editable" })).structuredContent.export;
-  const fontsInstalled = !copy.warnings.some((w: string) => /Not installed on this computer/.test(w));
-  check(copy.pages.length === 2 && (!fontsInstalled || copy.pages.every((p: { pass: boolean }) => p.pass)), `editable copy: ${JSON.stringify(copy)}`);
+  check(copy.pages.length === 2 && copy.pages.every((p: { pass: boolean }) => p.pass), `editable copy: ${JSON.stringify(copy)}`);
   const copyFile = (await call(docs, "save_files", { document_key: recreated.structuredContent.document_key, files: ["docx_editable"] })).structuredContent.saved[0].path as string;
-  const copyXml = strFromU8(unzipSync(await readFile(copyFile))["word/document.xml"]!);
-  check(/<wp:positionH relativeFrom="page">/.test(copyXml) && copyXml.includes("<wps:txbx>") && (!fontsInstalled || copyXml.includes("<w:tblpPr ")) && copyXml.includes("Recreation") && copyXml.includes("Matched"), `the editable copy should place text boxes${fontsInstalled ? " and a table" : ""} on the page`);
-  step(`editable Word copy of the recreation: ${copy.verification}${fontsInstalled ? "" : " (fonts not installed here)"}`);
+  const copyZip = unzipSync(await readFile(copyFile)), copyXml = strFromU8(copyZip["word/document.xml"]!);
+  check(/<wp:positionH relativeFrom="page">/.test(copyXml) && copyXml.includes("<wps:txbx>") && copyXml.includes("<w:tblpPr ") && copyXml.includes("Recreation") && copyXml.includes("Matched"), "the editable copy should place text boxes and a table on the page");
+  check(/<w:font w:name="Noto Sans"><w:embedRegular /.test(strFromU8(copyZip["word/fontTable.xml"]!)), "the editable copy should embed Noto Sans");
+  step(`editable Word copy of the recreation, Noto Sans embedded: ${copy.verification}`);
   // Forms: a fillable form filled through its fields (pdf-lib and fontkit bundled,
   // Noto Sans from the package), then a form without fields written on.
   const formPath = join(temp, "application.pdf");

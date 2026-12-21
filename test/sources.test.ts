@@ -65,6 +65,12 @@ test("tables: ruled grids with merged cells, text-aligned columns, and prose is 
   // Two text columns of a page have long cells: not a table.
   const twoColumns = [0, 1, 2, 3].flatMap((i) => [word("Lorem ipsum dolor sit amet consectetur elit", 72, 500 + i * 14), word("Sed do eiusmod tempor incididunt ut labore", 320, 500 + i * 14)]);
   assert.deepEqual(detectTables(twoColumns, []), []);
+  // A table with rounded outer corners: its outer rules stop 8 pt short of each corner.
+  const rounded: Segment[] = [[80, 100, 364, 100], [80, 160, 364, 160], [72, 108, 72, 152], [372, 108, 372, 152], [72, 130, 372, 130], [222, 100, 222, 160]];
+  const cells = [word("A", 80, 120), word("B", 230, 120), word("C", 80, 150), word("D", 230, 150)];
+  assert.deepEqual(detectTables(cells, rounded)[0]?.rows, [["A", "B"], ["C", "D"]], "rounded corners close their cells");
+  const apart: Segment[] = [[92, 100, 352, 100], [92, 160, 352, 160], [72, 120, 72, 140], [372, 120, 372, 140], [72, 130, 372, 130], [222, 100, 222, 160]];
+  assert.deepEqual(detectTables(cells, apart), [], "rules 20 pt short of a corner are not a rounded corner");
 });
 
 test("CSV quotes per RFC 4180 and defuses spreadsheet formulas without touching numbers", () => {

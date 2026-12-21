@@ -79,6 +79,18 @@ test("a paragraph whose bookmark was lost pairs by place; joined paragraphs say 
   assert.match(formats.map((c) => c.reason).join(" "), /underline[\s\S]*palette[\s\S]*size/);
 });
 
+test("formatting inside an inverted callout: its text color belongs to the block, never to the spans", () => {
+  const inverted = documentSchema.parse({ title: "Inverted", blocks: [{ type: "callout", inverted: true, title: "Heads up", text: "Nothing to eat after midnight." }] });
+  const base = native(editableDocument(inverted)), edit = clone(base);
+  formatText(edit as never, "eat", { bold: true });
+  formatText(edit as never, "midnight", { color: "#FF0000" });
+  const { changes } = wordDocumentChanges(base, edit, { design: { kind: "document", spec: inverted }, images: [] });
+  assert.deepEqual(changes.map((c) => [c.what, c.where, c.detail, c.representable]), [
+    ["formatting", { block: 0 }, { before: [{ text: "eat" }], after: [{ text: "eat", bold: true }] }, true],
+    ["formatting", { block: 0 }, { before: [{ text: "midnight." }], after: [{ text: "midnight", color: "#FF0000" }, { text: "." }] }, false],
+  ], "a color off the palette is still reported");
+});
+
 test("comments and tracked changes are proposals, listed apart from edits with where they are", () => {
   const base = native(editableDocument(spec)), edit = clone(base);
   // A tracked replacement in a table cell: "Ink" deleted, "Toner" inserted.

@@ -394,7 +394,7 @@ export interface Table {
   column_bounds: number[]; row_bounds: number[]; rows: string[][];
   spans?: { row: number; column: number; rows: number; columns: number }[];
 }
-const TOLERANCE = 3;
+const TOLERANCE = 3, ROUNDED = 12;
 export function detectTables(words: Word[], segments: Segment[]): Table[] {
   const ruled = ruledTables(words, segments);
   const inside = (w: Word, t: Table) => w.x + w.width / 2 >= t.x && w.x + w.width / 2 <= t.x + t.width && w.y + w.height / 2 >= t.y && w.y + w.height / 2 <= t.y + t.height;
@@ -423,6 +423,13 @@ function ruledTables(words: Word[], segments: Segment[]): Table[] {
   }
   if (h.length > 5000 || v.length > 5000) return []; // a drawing, not a table
   const hs = snapEdges(h), vs = snapEdges(v);
+  // A rounded corner: a horizontal and a vertical rule that both stop short of
+  // the point where they would meet (by up to its radius) reach it.
+  const short = (at: number, from: number, to: number) => at >= from - ROUNDED && at < from ? "from" : at <= to + ROUNDED && at > to ? "to" : null;
+  for (const he of hs) for (const ve of vs) {
+    const end = short(ve.at, he.from, he.to), side = short(he.at, ve.from, ve.to);
+    if (end && side) { he[end] = ve.at; ve[side] = he.at; }
+  }
   // Intersections, keyed by position, with the rules through them.
   const points = new Map<string, { x: number; y: number; h: Set<number>; v: Set<number> }>();
   hs.forEach((he, hi) => vs.forEach((ve, vi) => {

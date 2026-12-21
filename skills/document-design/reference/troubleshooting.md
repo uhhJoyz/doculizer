@@ -23,7 +23,8 @@ A page with `has_text_layer: false` (and `no_text_layer` in the `open_source` re
 
 ## Fonts
 
-- `typst_warnings` names a font family that isn't installed, and `export_docx` warnings list fonts Word won't find. Use the nearest installed substitute (`get_design_options` `fonts` and `other_fonts`; same-width families first: Liberation Sans for Helvetica/Arial, Liberation Serif for Times, Liberation Mono for Courier) and tell the user which fonts were substituted.
+- `design_document` refuses a font that is neither bundled nor installed: choose one from `get_design_options` `fonts` (bundled, embedded in Word files) or `other_fonts` (installed here).
+- `typst_warnings` names a font family that isn't available, and `export_docx` warnings list fonts Word won't find. Use the nearest available substitute (`fonts` first, then `other_fonts`; same-width families first: Liberation Sans for Helvetica/Arial, Liberation Serif for Times, Liberation Mono for Courier) and tell the user which fonts were substituted.
 - Fonts can't be uploaded as assets. A recreation in a substitute font may not pass the comparison where widths differ: see below.
 - Characters no bundled font has (`fill_form`, `check_form_boxes` errors): only Latin, Greek and Cyrillic text has a bundled font for forms. Ask the user how to write the value.
 

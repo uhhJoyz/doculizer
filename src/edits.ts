@@ -10,7 +10,7 @@
 // specs line by line and block by block; a filled form by its fields' values and
 // the text written on it. Everything read from the files is untrusted data.
 import { createHash } from "node:crypto";
-import { documentSchema, plain, resolvePalette, spans, wrappedBlocks, type Block, type DocumentSpec, type RichText } from "./model.js";
+import { documentSchema, invertedColors, plain, resolvePalette, spans, wrappedBlocks, type Block, type DocumentSpec, type RichText } from "./model.js";
 import { ANCHOR } from "./wordcraft.js";
 import { loadPdf, pageAnnotations, pageGraphics, pageInfo, styleWords, type Annotation, type Word } from "./pdf.js";
 import { ToolError } from "./process.js";
@@ -311,6 +311,10 @@ function richField(spec: DocumentSpec, where: Where): boolean {
   if (!b || where.part || where.row !== undefined) return false;
   return b.type === "heading" || b.type === "paragraph" || b.type === "list" || b.type === "callout" || b.type === "quote";
 }
+// The text color an inverted callout's runs carry, which belongs to the block, not its spans.
+function invertedInk(spec: DocumentSpec, block: Block | undefined): string | null {
+  return block?.type === "callout" && block.inverted ? colorHex(invertedColors(resolvePalette(spec)).ink) : null;
+}
 function formatFits(spec: DocumentSpec, where: Where | null, from: Fmt, to: Fmt): string | null {
   const palette = Object.entries(resolvePalette(spec)).filter(([role]) => ["primary", "accent", "text", "muted"].includes(role));
   const block = where?.block === undefined ? undefined : spec.blocks[where.block];
@@ -322,8 +326,8 @@ function formatFits(spec: DocumentSpec, where: Where | null, from: Fmt, to: Fmt)
     if (k === "bold" || k === "script") continue;
     if (k === "italic") { if (block?.type === "quote" && where?.part !== "attribution") return "Quotes are always italic in the design."; continue; }
     if (k === "link") { if (!to.link || /^https?:\/\//i.test(to.link)) continue; return "The design links only to http(s) addresses."; }
-    if (k === "color") { if (!to.color || palette.some(([, hex]) => hex.toUpperCase() === to.color)) continue; return `The design colors text only with its palette's primary, accent, text and muted colors; ${to.color} is none of them.`; }
-    if (k === "font") { if (!to.font || to.font === "DejaVu Sans Mono") continue; return `Text spans can't change font (only code spans, in DejaVu Sans Mono); the document's font is set once, in typography.font.`; }
+    if (k === "color") { if (!to.color || palette.some(([, hex]) => hex.toUpperCase() === to.color) || to.color === invertedInk(spec, block)) continue; return `The design colors text only with its palette's primary, accent, text and muted colors; ${to.color} is none of them.`; }
+    if (k === "font") { if (!to.font || to.font === "DejaVu Sans Mono") continue; return `Text spans can't change font (only code spans, in DejaVu Sans Mono); the document's fonts are set in typography: font for body text, heading_fonts for the title and each heading level.`; }
     if (k === "size") return "Text spans can't change size; the document's size is set once, in typography.size_pt.";
     return `The design has no ${k === "strike" ? "strikethrough" : k} for text spans.`;
   }
@@ -336,9 +340,10 @@ function role(spec: DocumentSpec, hex: string | undefined) {
   return found?.[0];
 }
 // Spec spans for text the user formatted: the agent can paste them into a block.
-function specSpans(spec: DocumentSpec | null, spans: ({ text: string } & Fmt)[]) {
+// `ink` is the color of the inverted callout holding them, which spans leave out.
+function specSpans(spec: DocumentSpec | null, spans: ({ text: string } & Fmt)[], ink: string | null = null) {
   return spans.map((s) => {
-    const color = (spec && role(spec, s.color)) ?? s.color;
+    const color = s.color === ink ? undefined : (spec && role(spec, s.color)) ?? s.color;
     return { text: s.text, ...s.bold ? { bold: true } : {}, ...s.italic ? { italic: true } : {}, ...s.font === "DejaVu Sans Mono" ? { code: true } : s.font ? { font: s.font } : {}, ...s.script ? { script: s.script } : {},
       ...s.link ? { link: s.link } : color && color !== "text" && !(s.link && color === "accent") ? { color } : {}, ...s.size ? { size: s.size } : {}, ...s.underline && !s.link ? { underline: s.underline } : {}, ...s.strike ? { strike: true } : {}, ...s.highlight ? { highlight: s.highlight } : {} };
   });
@@ -422,8 +427,8 @@ function paraChanges(b: Para, e: Para, where: Where, spec: DocumentSpec | null, 
     if (!group) return;
     const before = spansOf(b, group.from, group.to), afterSpans = spansOf(e, group.efrom, group.eto), from = formatAt(b, group.from);
     const reason = spec ? afterSpans.map(({ text: _, ...to }) => formatFits(spec, where, from, to)).find(Boolean) ?? null : null;
-    const span = spec ? spanAt(spec, where, group.from, group.to) : undefined;
-    out.push({ type: "changed", what: "formatting", where: span === undefined ? where : { ...where, span }, before: clip(e.text.slice(group.efrom, group.eto), 500), detail: { before: specSpans(spec, before), after: specSpans(spec, afterSpans) }, representable: !reason, ...reason ? { reason } : {} });
+    const span = spec ? spanAt(spec, where, group.from, group.to) : undefined, ink = spec && invertedInk(spec, block);
+    out.push({ type: "changed", what: "formatting", where: span === undefined ? where : { ...where, span }, before: clip(e.text.slice(group.efrom, group.eto), 500), detail: { before: specSpans(spec, before, ink), after: specSpans(spec, afterSpans, ink) }, representable: !reason, ...reason ? { reason } : {} });
     group = null;
   };
   for (const [x, y] of align(ta, te, (t) => t.text)) {

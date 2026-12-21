@@ -1,15 +1,16 @@
 // Build a self-contained desktop plugin for one OS/CPU: the bundled MCP server,
 // a Node runtime, Typst and its vetted packages, the WordCraft CLI, qpdf, pdf.js's
-// data files, tesseract.js's OCR core and English data, and the default fonts.
+// data files, tesseract.js's OCR core and English data, and the bundled fonts.
 // Every download is verified by SHA-256 before use and cached under .cache/downloads.
 //
 //   npm run package -- [win32-x64|win32-arm64|linux-x64|linux-arm64|darwin-arm64|darwin-x64]
 import { createHash } from "node:crypto";
-import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { build } from "esbuild";
 import { unzipSync } from "fflate";
+import { BUNDLED_FONTS, fontFile } from "../src/fonts.js";
 import { run } from "../src/process.js";
 
 const NODE = "26.15.1", TYPST = "0.15.1", WORDCRAFT = "0.13.2", VECTORCRAFT = "0.26.0", QPDF = "12.4.3";
@@ -25,15 +26,6 @@ const TESSDATA_BASE = "https://raw.githubusercontent.com/naptha/tessdata/806cd9a
 const TESSDATA: Record<string, [path: string, sha256: string]> = {
   "eng.traineddata.gz": ["4.0.0_best_int/eng.traineddata.gz", "45b4cb346724ac1774f1c36f42f182b887bcdb28ebe63e6fff90ac41f3fcff91"],
   "tessdata-LICENSE": ["LICENSE", "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"],
-};
-// Static Noto Sans from the official Noto site repository, pinned by commit and hash.
-const FONT_BASE = "https://raw.githubusercontent.com/notofonts/notofonts.github.io/1b7533d520de10deaac4179bd5c4735410868e2f/fonts";
-const FONTS: Record<string, [path: string, sha256: string]> = {
-  "NotoSans-Regular.ttf": ["NotoSans/unhinted/ttf/NotoSans-Regular.ttf", "f3961a9cde016d41a4879aecda1474d3a36d6bf54fa0e4643de029cc2248b0e8"],
-  "NotoSans-Bold.ttf": ["NotoSans/unhinted/ttf/NotoSans-Bold.ttf", "87cb2d84472a7d66da659ee47b6cdb9552326e8c128245231f191b6ac72529d9"],
-  "NotoSans-Italic.ttf": ["NotoSans/unhinted/ttf/NotoSans-Italic.ttf", "678288f868807d4d64a6f3b51466871d117d915780381ce9d0ed4b3bcbd06d37"],
-  "NotoSans-BoldItalic.ttf": ["NotoSans/unhinted/ttf/NotoSans-BoldItalic.ttf", "3d367743f371f28671d2764e911a53d7c20ec9b6aa8791d059e7090389fc52a5"],
-  "OFL.txt": ["LICENSE", "f2095b08bed08b23a6fe26112fcd679a2bee3f002eef077eb05d215ed1051bd8"],
 };
 // Vetted MIT-licensed Typst Universe packages, pinned by hash: meander wraps text
 // around images; hy-dro-gen hyphenates for it. They are installed under the
@@ -183,8 +175,20 @@ for (const file of (await files(packageRoot)).filter((f) => f.endsWith(".typ")))
 }
 await writeFile(join(out, "notices", "typst-packages", "README.txt"), `${Object.entries(TYPST_PACKAGES).map(([name, [version]]) => `${name} ${version}`).join(" and ")} come from Typst Universe (packages.typst.org), verified by SHA-256, under the MIT licenses in this folder.\nThey are installed in typst-packages/doculizer/ unmodified except that imports of each other's @preview names are rewritten to @doculizer, so they resolve to the bundled copies.\nhy-dro-gen's assets/hypher.wasm is built from typst/hypher (MIT or Apache-2.0) with its TeX hyphenation patterns, which keep their own licenses: https://github.com/typst/hypher\n`);
 
+// The bundled fonts (src/fonts.ts): every face in fonts/ under its own file
+// name, each family's license in notices/fonts/<family>/.
 await mkdir(join(out, "fonts"), { recursive: true });
-for (const [name, [path, digest]] of Object.entries(FONTS)) await copyFile(await download(`${FONT_BASE}/${path}`, digest), join(out, "fonts", name));
+for (const font of BUNDLED_FONTS) {
+  for (const [path, digest] of Object.values(font.faces)) {
+    const destination = join(out, "fonts", fontFile(path));
+    if (await stat(destination).catch(() => null)) throw new Error(`Two bundled fonts share the file name ${fontFile(path)}`);
+    await copyFile(await download(`${font.source}/${path}`, digest), destination);
+  }
+  const [license, digest] = font.license;
+  await mkdir(join(out, "notices", "fonts", font.family), { recursive: true });
+  await copyFile(await download(`${font.source}/${license}`, digest, `${font.family}-${fontFile(license)}`), join(out, "notices", "fonts", font.family, fontFile(license)));
+}
+await writeFile(join(out, "notices", "fonts", "README.txt"), `fonts/ holds ${BUNDLED_FONTS.map((f) => f.family).join(", ")}: static TrueType fonts under the SIL Open Font License 1.1 (each family's license, with its copyright and Reserved Font Names, is in its folder here), from their official repositories at pinned commits, verified by SHA-256 and unmodified.\nEditable Word files Doculizer exports embed the faces they use, unmodified apart from the obfuscation Office Open XML specifies for embedded fonts.\n`);
 
 // Self-contained server files; record the licenses of every bundled package.
 const bundle = await build({

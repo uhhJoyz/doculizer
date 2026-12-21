@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { unzipSync, strFromU8 } from "fflate";
 import { DocumentService, comparePng, pngSize } from "../src/service.js";
 import { run } from "../src/process.js";
@@ -18,6 +18,7 @@ import { readPdfPages } from "../src/edits.js";
 import { PDFDocument } from "pdf-lib";
 
 const enabled = process.env.DOCULIZER_INTEGRATION === "1";
+const bundledFonts = existsSync("build/doculizer-linux-x64/fonts") ? [resolve("build/doculizer-linux-x64/fonts")] : [];
 // The text of a DOCX's runs in document order, text boxes included (WordCraft's text export leaves those out).
 const wordText = (xml: string) => [...xml.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((m) => m[1]).join("");
 test("real Typst and WordCraft: multipage designs, both exports, native content, palette, idempotency and render parity", { skip: !enabled, timeout: 240000 }, async () => {
@@ -184,6 +185,42 @@ test("SVG and PNG images are copied into the design, drawn by Typst and placed i
     const [banner, red] = [...xml.matchAll(/<wp:extent cx="(\d+)" cy="(\d+)"/g)].map((m) => Number(m[1]) / Number(m[2]));
     assert.ok(Math.abs(banner! - 3) < 0.05, `banner keeps its 3:1 aspect ratio (${banner})`);
     assert.ok(Math.abs(red! - 2) < 0.05, `PNG keeps its 2:1 aspect ratio (${red})`);
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("bundled fonts per heading level reach the PDF and are embedded in the Word file; rounded corners and an inverted callout in both", { skip: !enabled || !existsSync("build/doculizer-linux-x64/fonts/Lora-Regular.ttf"), timeout: 180000 }, async () => {
+  const cfg = await testConfig({ fontPaths: bundledFonts }), service = new DocumentService(cfg);
+  await service.init();
+  try {
+    const svg = join(cfg.dataDir, "tile.svg");
+    await writeFile(svg, '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="#C81E1E"/></svg>');
+    await assert.rejects(service.design({ ...sample(), typography: { font: "Lora", heading_fonts: { h2: "No Such Font" } } }), /'No Such Font': no such font is bundled or installed/);
+    const { record, documentKey } = await service.design({ title: "Clinic handbook", corners: "rounded", typography: { font: "Lora", heading_fonts: { title: "Bebas Neue", h1: "Montserrat" } }, blocks: [
+      { type: "heading", level: 1, text: "Before you arrive" },
+      { type: "callout", inverted: true, title: "Nothing to eat after midnight", text: [{ text: "Water is fine until 6 am, " }, { text: "coffee is not", italic: true }, { text: "." }] },
+      { type: "image", path: svg, alt: "Red tile", width_pct: 40, wrap: "none" },
+    ] }), dir = service.store.dir(record.id);
+    const [page] = await readPdfPages(new Uint8Array(await readFile(join(dir, "document.pdf"))), cfg.pdfjsData, 1);
+    const fontOf = (text: string) => page!.words.find((w) => w.text === text)?.font.replace(/^[A-Z]{6}\+/, "");
+    assert.deepEqual([fontOf("Clinic"), fontOf("arrive"), fontOf("midnight"), fontOf("coffee")], ["BebasNeue-Regular", "Montserrat-Bold", "Lora-Bold", "Lora-Italic"]);
+    const shot = PNG.sync.read(await readFile(join(dir, "page-1.png"))), at = (x: number, y: number) => [...shot.data.subarray((y * shot.width + x) * 4, (y * shot.width + x) * 4 + 3)];
+    let tile = { x0: shot.width, y0: shot.height };
+    for (let y = 0; y < shot.height; y++) for (let x = 0; x < shot.width; x++) if (at(x, y).join() === "200,30,30") { tile = { x0: Math.min(tile.x0, x), y0: Math.min(tile.y0, y) }; }
+    assert.ok(tile.x0 < shot.width, "the tile is drawn");
+    assert.notEqual(at(tile.x0 + 1, tile.y0 + 1).join(), "200,30,30", "its corner is rounded off");
+    const { info } = await service.export(documentKey, "editable"), zip = unzipSync(await readFile(join(dir, info.file)));
+    assert.match(info.warnings.join(" "), /fonts are embedded in the file/);
+    const table = strFromU8(zip["word/fontTable.xml"]!);
+    assert.deepEqual([...table.matchAll(/<w:font w:name="([^"]+)">((?:<w:embed\w+ [^>]+\/>)+)<\/w:font>/g)].map((m) => [m[1], [...m[2]!.matchAll(/<w:embed(\w+) /g)].map((e) => e[1]).join(" ")]),
+      [["Bebas Neue", "Regular"], ["Lora", "Regular Bold Italic BoldItalic"], ["Montserrat", "Regular Bold Italic BoldItalic"]]);
+    assert.equal(Object.keys(zip).filter((k) => /^word\/fonts\/font\d+\.odttf$/.test(k)).length, 9);
+    assert.match(strFromU8(zip["word/settings.xml"]!), /<w:embedTrueTypeFonts\/>/);
+    const styles = strFromU8(zip["word/styles.xml"]!);
+    assert.match(styles, /w:styleId="Title"[\s\S]*?w:ascii="Bebas Neue"/); assert.match(styles, /w:styleId="Heading1"[\s\S]*?w:ascii="Montserrat"/);
+    assert.match(strFromU8(zip["word/document.xml"]!), /<w:shd [^>]*w:fill="163B50"/, "the inverted callout's cell");
+    const picture = PNG.sync.read(Buffer.from(zip[Object.keys(zip).find((k) => /^word\/media\/.+\.png$/.test(k))!]!));
+    assert.equal(picture.data[3], 0, "the Word picture's corner is transparent");
+    assert.equal(picture.data[(Math.floor(picture.height / 2) * picture.width + Math.floor(picture.width / 2)) * 4 + 3], 255);
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 
@@ -675,7 +712,6 @@ const darkIn = (png: PNG, r: { x: number; y: number; width: number; height: numb
   }
   return n;
 };
-const bundledFonts = existsSync("build/doculizer-linux-x64/fonts") ? ["build/doculizer-linux-x64/fonts"] : [];
 test("forms: a fillable form's preview shows its fields; filled (Unicode in Noto Sans), previewed and zoomed page by page, copied to Word, saved, edited in a viewer, revised and restored", { skip: !enabled, timeout: 240000 }, async () => {
   const cfg = await testConfig(bundledFonts.length ? { fontPaths: bundledFonts } : {}), service = new DocumentService(cfg), dir = cfg.dataDir;
   await service.init();

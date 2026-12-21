@@ -26,6 +26,9 @@ export const spanSchema = z.object({
 export const richTextSchema = z.union([text, z.array(spanSchema).min(1).max(200)]);
 export type RichText = z.infer<typeof richTextSchema>;
 const align = z.enum(["left", "center", "right", "justify"]);
+const fontName = z.string().regex(/^[\p{L}\p{N} ._-]{1,80}$/u);
+// The corner radius of callouts, tables and images in a rounded design, in points.
+export const RADIUS = 8;
 // Narrower is a mark rather than a picture; wider leaves too little room for text
 // beside it. The gap between a wrapped image and its text is in points, for PDF
 // and Word alike.
@@ -35,7 +38,10 @@ export const blockSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("paragraph"), text: richTextSchema, align: align.optional() }).strict(),
   z.object({ type: z.literal("list"), ordered: z.boolean().default(false), items: z.array(richTextSchema).min(1).max(100) }).strict(),
   z.object({ type: z.literal("table"), headers: z.array(text).min(1).max(8), rows: z.array(z.array(text).max(8)).min(1).max(100), widths: z.array(z.number().positive().max(100)).max(8).optional() }).strict(),
-  z.object({ type: z.literal("callout"), title: text.optional(), text: richTextSchema }).strict(),
+  z.object({
+    type: z.literal("callout"), title: text.optional(), text: richTextSchema,
+    inverted: z.boolean().optional().describe("Invert the page's lightness for a point the reader must not miss: a block in the palette's primary color with text in the background color (dark with light text on a light page, light with dark text on a dark page). Span colors inside it give way to that text color"),
+  }).strict(),
   z.object({ type: z.literal("quote"), text: richTextSchema, attribution: text.optional() }).strict(),
   z.object({ type: z.literal("divider") }).strict(),
   z.object({ type: z.literal("page_break") }).strict(),
@@ -83,10 +89,13 @@ const documentBaseSchema = z.object({
     margin_pt: z.number().min(28).max(100).default(54),
   }).strict().default({ size: "a4", orientation: "portrait", margin_pt: 54 }),
   typography: z.object({
-    font: z.string().regex(/^[\p{L}\p{N} ._-]{1,80}$/u).default("Noto Sans"),
+    font: fontName.default("Noto Sans").describe("Body text: paragraphs, lists, tables, callouts, captions"),
+    heading_fonts: z.object({ title: fontName.optional(), h1: fontName.optional(), h2: fontName.optional(), h3: fontName.optional() }).strict().optional()
+      .describe("Fonts of the title and each heading level. h1 defaults to font, h2 to h1, h3 to h2, title to h1"),
     size_pt: z.number().min(8).max(16).default(11),
     line_height: z.number().min(1).max(1.8).default(1.25),
   }).strict().default({ font: "Noto Sans", size_pt: 11, line_height: 1.25 }),
+  corners: z.enum(["square", "rounded"]).default("square").describe(`One corner style for the whole document: callouts, tables and images get square or rounded (${RADIUS} pt) corners. Match the images' own shapes`),
   header: text.max(200).optional(),
   footer: text.max(200).optional(),
   page_numbers: z.boolean().default(true),
@@ -126,6 +135,21 @@ export function colorContrast(a: string, b: string): number {
 // defaults need light headings and consequently dark text on that light fill.
 export function tableHeaderText(primary: string): string {
   return colorContrast(primary, "#FFFFFF") >= colorContrast(primary, "#000000") ? "#FFFFFF" : "#000000";
+}
+// An inverted callout swaps the page's lightness: it is filled with the primary
+// color, or with the text color where primary is too close to the background,
+// and lettered in the background color.
+export function invertedColors(p: Palette): { fill: string; ink: string } {
+  return { fill: colorContrast(p.primary, p.background) >= 4.5 ? p.primary : p.text, ink: p.background };
+}
+// The font of the title and of each heading level: an unset level takes the one above it.
+export function headingFonts(d: DocumentSpec): { title: string; 1: string; 2: string; 3: string } {
+  const set = d.typography.heading_fonts ?? {}, h1 = set.h1 ?? d.typography.font, h2 = set.h2 ?? h1;
+  return { title: set.title ?? h1, 1: h1, 2: h2, 3: set.h3 ?? h2 };
+}
+// Every font family the document names.
+export function documentFonts(d: DocumentSpec): string[] {
+  return [...new Set([d.typography.font, ...Object.values(headingFonts(d))])];
 }
 export function spans(t: RichText) { return typeof t === "string" ? [{ text: t }] : t; }
 export function plain(t: RichText) { return spans(t).map((s) => s.text).join(""); }

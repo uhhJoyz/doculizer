@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "doculizer",
-  "version": "0.12.2",
+  "version": "0.13.0",
   "description": "Design palette-aware Typst documents on your computer and export them to Word through WordCraft.",
   "keywords": [
     "documents",

@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { dimensions, resolvePalette, spans, tableHeaderText, WRAP_GAP, wrapSide, type DocumentSpec, type RichText } from "./model.js";
+import { hasBold, type FontFace } from "./fonts.js";
+import { dimensions, headingFonts, invertedColors, resolvePalette, spans, tableHeaderText, WRAP_GAP, wrapSide, type DocumentSpec, type RichText } from "./model.js";
 import type { LaidOutPage } from "./word-layout.js";
 
 type Props = Record<string, unknown>;
@@ -16,6 +18,8 @@ export interface NativeDocument {
   parts?: Record<string, { kind: string; blocks: NativeBlock[] }>;
   media?: Record<string, string>;
   customProps?: { name: string; value: string }[];
+  // Package parts WordCraft writes as they are (base64), with its records of their content types and relationships.
+  passthrough?: Record<string, string>;
 }
 // Every paragraph of an editable export starts with a hidden bookmark (Word
 // hides names starting with "_") naming its place in the specification: title,
@@ -31,7 +35,8 @@ function anchored(p: NativePara, place: string): NativePara {
 // A custom document property naming the design and export a Word file came
 // from, so a copy the user saved elsewhere is compared with the right baseline.
 export const DESIGN_PROPERTY = "DoculizerDesign";
-function paragraph(t: RichText, d: DocumentSpec, props: Props = {}, chr: Props = {}): NativePara {
+// `ink` is an inverted callout's text color, which its spans and links keep.
+function paragraph(t: RichText, d: DocumentSpec, props: Props = {}, chr: Props = {}, ink?: string): NativePara {
   const palette = resolvePalette(d), ss = spans(t);
   return {
     kind: "para", text: ss.map((s) => s.text).join(""),
@@ -39,8 +44,8 @@ function paragraph(t: RichText, d: DocumentSpec, props: Props = {}, chr: Props =
       ...chr, ...(s.bold ? { bold: true } : {}), ...(s.italic ? { italic: true } : {}),
       ...(s.code ? { font: "DejaVu Sans Mono" } : {}),
       ...(s.script ? { vertAlign: s.script === "sub" ? "subscript" : "superscript" } : {}),
-      ...(s.color ? { color: palette[s.color] } : {}),
-      ...(s.link ? { link: s.link, underline: "single", color: palette.accent } : {}),
+      ...(s.color && !ink ? { color: palette[s.color] } : {}),
+      ...(s.link ? { link: s.link, underline: "single", color: ink ?? palette.accent } : {}),
     } })), props: { style: "Normal", ...props }, mark: chr,
   };
 }
@@ -49,23 +54,25 @@ function base(d: DocumentSpec): NativeDocument {
   return {
     body: [], lastSection: { pageW: w, pageH: h, landscape: d.page.orientation === "landscape", marginTop: m, marginBottom: m, marginLeft: m, marginRight: m, header: m / 2, footer: m / 2 },
     core: { title: d.title, creator: d.author ?? "", description: "Designed with Typst; exported with WordCraft CLI" },
-    settings: { pageColor: resolvePalette(d).background, majorFont: d.typography.font, minorFont: d.typography.font },
+    settings: { pageColor: resolvePalette(d).background, majorFont: headingFonts(d)[1], minorFont: d.typography.font },
   };
 }
 // A placed image for the editable export: PNG bytes rendered at its laid-out size in points.
 export interface RasterImage { data: Buffer; w: number; h: number }
 // `images` holds one raster per image block, in block order.
 export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): NativeDocument {
-  const doc = base(d), p = resolvePalette(d), size = d.typography.size_pt;
+  const doc = base(d), p = resolvePalette(d), size = d.typography.size_pt, fonts = headingFonts(d);
   const style = (id: string, chr: Props, para: Props = {}) => ({ id, name: id, kind: "paragraph", basedOn: id === "Normal" ? null : "Normal", next: "Normal", quick: true, chr, para });
+  // A heading or title font other than the body's, bold only where the family has a bold face.
+  const face = (family: string) => ({ ...family !== d.typography.font ? { font: family } : {}, bold: hasBold(family) });
   doc.styles = {
     defaultChr: { font: d.typography.font, size, color: p.text },
     defaultParaPresent: true,
     defaultPara: { spaceBefore: 0, spaceAfter: 8, lineSpacing: { rule: "multiple", value: d.typography.line_height }, widowControl: true },
     styles: [
-      style("Normal", {}), style("Title", { size: size * 2.5, bold: true, color: p.primary }, { spaceAfter: 6, keepNext: true }),
+      style("Normal", {}), style("Title", { ...face(fonts.title), size: size * 2.5, color: p.primary }, { spaceAfter: 6, keepNext: true }),
       style("Subtitle", { size: size * 1.15, color: p.muted }, { spaceAfter: 14, keepNext: true }),
-      ...[1, 2, 3].map((level) => style(`Heading${level}`, { bold: true, size: size * [1.65, 1.3, 1.1][level - 1]!, color: level === 3 ? p.accent : p.primary }, { spaceBefore: 14, spaceAfter: 6, keepNext: true, keepLines: true, outlineLevel: level - 1 })),
+      ...([1, 2, 3] as const).map((level) => style(`Heading${level}`, { ...face(fonts[level]), size: size * [1.65, 1.3, 1.1][level - 1]!, color: level === 3 ? p.accent : p.primary }, { spaceBefore: 14, spaceAfter: 6, keepNext: true, keepLines: true, outlineLevel: level - 1 })),
     ],
   };
   doc.body.push(anchored(paragraph(d.title, d, { style: "Title" }), "title"));
@@ -107,10 +114,17 @@ export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): N
         break;
       }
       case "callout": {
-        const blocks: NativeBlock[] = [];
-        if (b.title) blocks.push(anchored(paragraph(b.title, d, { spaceAfter: 5, keepNext: true }, { bold: true, color: p.primary }), `${i}_ttl`));
-        blocks.push(anchored(paragraph(b.text, d, { spaceAfter: 0 }), `${i}`));
-        doc.body.push({ kind: "table", grid: [dimensions(d).w - 2 * d.page.margin_pt], props: { widthPct: 100, fixed: true, cellMargins: [10, 10, 10, 10] }, rows: [{ props: { cantSplit: true }, cells: [{ props: { span: 1, shading: p.surface, borders: { left: border(p.accent, 3) } }, blocks }] }] });
+        // Word draws a cell's corners square, whatever the design's corners.
+        const blocks: NativeBlock[] = [], inverted = b.inverted ? invertedColors(p) : null;
+        if (inverted) {
+          if (b.title) blocks.push(anchored(paragraph(b.title, d, { spaceAfter: 5, keepNext: true }, { bold: true, size: size * 1.15, color: inverted.ink }), `${i}_ttl`));
+          blocks.push(anchored(paragraph(b.text, d, { spaceAfter: 0 }, { color: inverted.ink }, inverted.ink), `${i}`));
+        } else {
+          if (b.title) blocks.push(anchored(paragraph(b.title, d, { spaceAfter: 5, keepNext: true }, { bold: true, color: p.primary }), `${i}_ttl`));
+          blocks.push(anchored(paragraph(b.text, d, { spaceAfter: 0 }), `${i}`));
+        }
+        const cell = inverted ? { span: 1, shading: inverted.fill } : { span: 1, shading: p.surface, borders: { left: border(p.accent, 3) } };
+        doc.body.push({ kind: "table", grid: [dimensions(d).w - 2 * d.page.margin_pt], props: { widthPct: 100, fixed: true, cellMargins: inverted ? [12, 12, 12, 12] : [10, 10, 10, 10] }, rows: [{ props: { cantSplit: true }, cells: [{ props: cell, blocks }] }] });
         doc.body.push(paragraph("", d, { spaceAfter: 6, lineSpacing: { rule: "exactly", value: 1 } }));
         break;
       }
@@ -203,6 +217,54 @@ export async function visualDocument(d: DocumentSpec | { title: string }, pages:
       objects: [{ type: "image", media: name, w, h, alt: `${d.title} — page ${index + 1}. Visual copy; see the original PDF for selectable text.`, float: { wrap: "behindText", hRel: "page", vRel: "page", x: 0, y: 0 } }] }] };
   })));
   return doc;
+}
+// The font families a document's text names (styles, runs, list markers), and
+// whether any of it is bold or italic: the faces an editable Word file needs.
+export function usedFonts(doc: NativeDocument): { families: Set<string>; bold: boolean; italic: boolean } {
+  const families = new Set<string>();
+  let bold = false, italic = false;
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) { value.forEach(walk); return; }
+    if (!value || typeof value !== "object") return;
+    for (const [key, v] of Object.entries(value)) {
+      if (key === "font" && typeof v === "string") families.add(v);
+      else if (key === "bold" && v === true) bold = true;
+      else if (key === "italic" && v === true) italic = true;
+      else walk(v);
+    }
+  };
+  walk([doc.body, doc.styles, doc.parts, doc.numbering]);
+  return { families, bold, italic };
+}
+export interface EmbeddedFace { family: string; face: FontFace; data: Buffer }
+const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main", R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const EMBED: Record<FontFace, string> = { regular: "embedRegular", bold: "embedBold", italic: "embedItalic", bold_italic: "embedBoldItalic" };
+const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+const base64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+// Embed font files in the Word file, as Word does with "Embed fonts in the
+// file" (kept when the user saves it again in Word): each face an obfuscated
+// part of the font table (ECMA-376 Part 1, 17.8.1: the first 32 bytes XORed with
+// the 16 bytes of the face's key, a GUID read from its last byte back). The parts
+// reach WordCraft as passthrough parts, with the content types and
+// relationships it records for embedded parts it reads from a file.
+export function embedFonts(doc: NativeDocument, faces: EmbeddedFace[]) {
+  if (!faces.length) return;
+  const passthrough = doc.passthrough ??= {}, records = ["P\tword/fontTable.xml\tapplication/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"], relationships: string[] = [];
+  const families = new Map<string, string[]>(), order = Object.keys(EMBED);
+  [...faces].sort((a, b) => a.family.localeCompare(b.family) || order.indexOf(a.face) - order.indexOf(b.face)).forEach(({ family, face, data }, i) => {
+    const hex = createHash("sha256").update(data).digest("hex").slice(0, 32).toUpperCase();
+    const key = `{${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}}`, mask = Buffer.from(hex, "hex").reverse();
+    const obfuscated = Buffer.from(data);
+    for (let k = 0; k < 32; k++) obfuscated[k]! ^= mask[k % 16]!;
+    const part = `word/fonts/font${i + 1}.odttf`, id = `rIdFont${i + 1}`;
+    passthrough[part] = obfuscated.toString("base64");
+    records.push(`P\t${part}\tapplication/vnd.openxmlformats-officedocument.obfuscatedFont`);
+    relationships.push(`R\tword/fontTable.xml\t${id}\t${R}/font\t${part}\tI`);
+    families.set(family, [...families.get(family) ?? [], `<w:${EMBED[face]} r:id="${id}" w:fontKey="${key}"/>`]);
+  });
+  passthrough["word/fontTable.xml"] = base64(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:fonts xmlns:w="${W}" xmlns:r="${R}">${[...families].map(([family, embeds]) => `<w:font w:name="${xml(family)}">${embeds.join("")}</w:font>`).join("")}</w:fonts>`);
+  passthrough["wordcraft:embedded.parts"] = base64(`${[...records, ...relationships].join("\n")}\n`);
+  passthrough["wordcraft:settings.orig"] = base64(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="${W}"><w:embedTrueTypeFonts/></w:settings>`);
 }
 // An editable copy of a PDF's pages, each rebuilt by layoutPage (word-layout.ts):
 // text in text boxes, tables, shapes and pictures anchored where the PDF has them.

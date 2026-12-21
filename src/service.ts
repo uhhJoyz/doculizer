@@ -1,11 +1,12 @@
 import { extname, isAbsolute, join, relative } from "node:path";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile, stat } from "node:fs/promises";
-import { dimensions, documentInputSchema, documentSchema, wrappedBlocks, type DocumentSpec } from "./model.js";
-import { imageLayout, makeTypst, quote, type ImageLayout } from "./typst.js";
-import { DESIGN_PROPERTY, editableDocument, layoutDocument, visualDocument, type NativeDocument, type RasterImage } from "./wordcraft.js";
+import { bundledFont, fontFile, type FontFace } from "./fonts.js";
+import { dimensions, documentFonts, documentInputSchema, documentSchema, wrappedBlocks, type DocumentSpec } from "./model.js";
+import { cornered, imageLayout, makeTypst, type ImageLayout } from "./typst.js";
+import { DESIGN_PROPERTY, editableDocument, embedFonts, layoutDocument, usedFonts, visualDocument, type EmbeddedFace, type NativeDocument, type RasterImage } from "./wordcraft.js";
 import { layoutPage, metricsProbe, pageFaces, readLayout, type Face, type LayoutMode, type LayoutPage } from "./word-layout.js";
 import { execute, Gate, offlineEnv, run, ToolError } from "./process.js";
 import { equal, hash, Store, UnknownKey, type BlockStart, type FormMade, type SavedDesign, type SavedDocument, type SavedPdf, type SavedTypst, type ExportInfo, type PageMatch } from "./store.js";
@@ -143,7 +144,8 @@ export class DocumentService {
     if (!this.cfg.typstPackages && spec.blocks.some((_, i) => wrappedBlocks(spec.blocks, i))) throw new ToolError("Text wrap needs the Typst packages bundled with the plugin, and they are missing. Reinstall the plugin, or set wrap to none.");
     const images = await readImages(spec), previous = await this.predecessor(link);
     return this.gate.use(async () => {
-      if (!(await this.availableFonts()).includes(spec.typography.font)) throw new ToolError(`Font '${spec.typography.font}' is not installed. Call get_design_options for available fonts.`);
+      const fonts = await this.availableFonts(), unknown = documentFonts(spec).filter((f) => !fonts.includes(f));
+      if (unknown.length) throw new ToolError(`${unknown.map((f) => `'${f}'`).join(", ")}: no such font is bundled or installed. Choose from get_design_options fonts (bundled) or other_fonts (installed).`);
       const { record, documentKey } = await this.store.create(spec), dir = this.store.dir(record.id);
       let replaced: string | undefined, layout: ImageLayout | undefined;
       try {
@@ -254,9 +256,9 @@ export class DocumentService {
       throw new ToolError(`Typst could not compile the document:\n${stderr.trim().slice(0, 4000)}${hint}`);
     }
   }
-  // Bundled fonts supplement, never replace, the user's installed fonts.
   // Word gets each image as a PNG rendered by Typst at its laid-out width, so SVG
-  // and photos alike keep the size and aspect ratio they have in the PDF.
+  // and photos alike keep the size and aspect ratio they have in the PDF, and the
+  // corners of a rounded design (transparent outside them).
   private async rasterImages(record: SavedDocument): Promise<RasterImage[]> {
     const dir = this.store.dir(record.id), spec = record.spec;
     const column = dimensions(spec).w - 2 * spec.page.margin_pt;
@@ -265,7 +267,7 @@ export class DocumentService {
       const stem = `raster-${i + 1}`, file = record.images?.[i];
       if (!file) throw new ToolError("This design predates image support; design it again to export images.");
       const w = column * block.width_pct / 100;
-      await writeFile(join(dir, `${stem}.typ`), `#set page(width: ${w}pt, height: auto, margin: 0pt, fill: none)\n#image(${quote(file)}, width: 100%)\n`, { mode: 0o600 });
+      await writeFile(join(dir, `${stem}.typ`), `#set page(width: ${w}pt, height: auto, margin: 0pt, fill: none)\n#${cornered(spec, file, null)}\n`, { mode: 0o600 });
       try {
         await this.typst(["compile", "--root", dir, "--format", "png", "--ppi", String(this.cfg.dpi), `${stem}.typ`, `${stem}.png`], dir);
         const data = await readFile(join(dir, `${stem}.png`)), size = pngSize(data);
@@ -274,6 +276,7 @@ export class DocumentService {
     }));
   }
   private async typst(args: string[], cwd: string) { return (await this.typstRun(args, cwd)).stdout; }
+  // Bundled fonts supplement, never replace, the user's installed fonts.
   // Every Typst run is offline: packages come only from the bundled folder, the
   // cache Typst would download into is an empty folder of the job, and downloads
   // are blocked (offlineEnv). The user's own Typst package folders are never used.
@@ -306,9 +309,12 @@ export class DocumentService {
     } else if (record.kind !== undefined) return this.saveExport(record, await this.editableCopy(dir, record.kind === "pdf" ? record.view ?? "document.pdf" : "document.pdf", record.title, record.sizes, `${record.id} ${mode}`));
     else native = editableDocument(record.spec, await this.rasterImages(record));
     const info = { pages: await this.writeDocx(dir, stem, native, `${record.id} ${mode}`) };
+    const unembedded = [...usedFonts(native).families].filter((f) => !this.embeddable(f)).sort();
     const warnings = mode === "visual"
       ? ["Visual facsimile: pages are images, not editable/searchable text. Use the PDF for selectable text; use editable mode for Word editing.", `Page images are rendered at ${this.cfg.dpi} DPI; fine detail may soften at high zoom or in print.`]
-      : ["Editable export preserves content, palette, page setup, styles, tables and lists, but Typst and Word use different layout engines. Line wrapping and pagination are not guaranteed to match.", "Fonts must also be installed on the recipient's computer. WordCraft is alpha; inspect the downloaded DOCX before sharing."];
+      : ["Editable export preserves content, palette, page setup, styles, tables and lists, but Typst and Word use different layout engines. Line wrapping and pagination are not guaranteed to match. Callouts and tables have square corners in Word.",
+        unembedded.length ? `${unembedded.join(", ")} must be installed wherever the file is opened, or Word shows a substitute; bundled fonts are embedded in the file.` : "Its fonts are embedded in the file, so Word shows them without installing anything.",
+        "WordCraft is alpha; inspect the downloaded DOCX before sharing."];
     let verification = "Content and layout settings generated from the same document specification; no pixel-parity claim.";
     if (mode === "visual") {
       if (info.pages !== record.pages) throw new ToolError(`Visual export has ${info.pages} pages; Typst has ${record.pages}. Refusing to label it a matching export.`);
@@ -338,10 +344,11 @@ export class DocumentService {
     await this.store.save(current);
   }
   // The final DOCX is written by WordCraft from its native JSON, never by a
-  // different DOCX library. tag names the design and export (DESIGN_PROPERTY).
-  // Returns WordCraft's page count.
+  // different DOCX library, with the bundled fonts its text uses embedded. tag
+  // names the design and export (DESIGN_PROPERTY). Returns WordCraft's page count.
   private async writeDocx(dir: string, stem: string, native: NativeDocument, tag: string): Promise<number> {
     native.customProps = [{ name: DESIGN_PROPERTY, value: tag }];
+    embedFonts(native, await this.bundledFaces(native));
     await writeFile(join(dir, `${stem}.json`), JSON.stringify(native), { mode: 0o600 });
     await this.wc(["convert", `${stem}.json`, `${stem}.docx`], dir);
     const info = JSON.parse(await this.wc(["info", `${stem}.docx`], dir)) as { pages?: number };
@@ -378,8 +385,8 @@ export class DocumentService {
     const warnings = [
       "Editable copy rebuilt from the PDF's pages: the text is real, editable text in text boxes anchored where the PDF has it, ruled tables are Word tables, and shapes and pictures sit behind the text. Word does not reflow text from one box into another: a longer edit may need its box moved or resized.",
       ...count !== n ? [`WordCraft laid the copy out on ${count} page(s) instead of ${n}; no page was checked.`] : failed.length ? [`Page(s) ${failed.join(", ")} do not match the PDF within tolerance: see pages for where they differ. Say so when delivering; the PDF is exact.`] : [],
-      ...uninstalled.length ? [`Not installed on this computer: ${uninstalled.slice(0, 5).join(", ")}${uninstalled.length > 5 ? " and others" : ""}. Doculizer bundles fonts for Typst only, so Word and the check use a substitute until the font is installed.`] : [],
-      "Fonts must also be installed on the recipient's computer. Checked with WordCraft's renderer, not Microsoft Word: review the copy in Word before sharing.",
+      ...uninstalled.length ? [`Not installed on this computer and not bundled with Doculizer: ${uninstalled.slice(0, 5).join(", ")}${uninstalled.length > 5 ? " and others" : ""}. Word and the check use a substitute until the font is installed.`] : [],
+      "Bundled fonts are embedded in the file; any other font must be installed wherever it is opened. Checked with WordCraft's renderer, not Microsoft Word: review the copy in Word before sharing.",
     ];
     const verification = count !== n ? `WordCraft laid the copy out on ${count} page(s); the PDF has ${n}. No page was compared, so none is claimed to match.`
       : `Each page rendered by WordCraft at ${dpi} DPI and compared with the PDF page by the recreation check (tolerance ${COPY_TOLERANCE} px at 144 DPI): ${n - failed.length} of ${n} match${failed.length ? `; page(s) ${failed.join(", ")} differ` : ""}. This does not certify Microsoft Word rendering.`;
@@ -404,7 +411,8 @@ export class DocumentService {
   // Word's name for each font the pages use, with the advances Word will give
   // its space and its words, which Typst measures on the installed font (a PDF
   // need not hold a space, and its words' widths include tracking and special
-  // glyphs). Also the families Word cannot find: those not installed here.
+  // glyphs). Also the families Word cannot find: those neither installed here
+  // nor bundled (embedded in the file).
   private async fontFaces(pages: LayoutPage[], dir: string) {
     const named = Object.entries(pageFaces(pages, await this.availableFonts())), faces: Record<string, Face> = {};
     if (named.length) {
@@ -421,7 +429,7 @@ export class DocumentService {
       } finally { await rm(root, { recursive: true, force: true }); }
     }
     const installed = await this.installedFonts();
-    return { faces, uninstalled: [...new Set(Object.values(faces).map((f) => f.family))].filter((f) => !installed.has(f)).sort() };
+    return { faces, uninstalled: [...new Set(Object.values(faces).map((f) => f.family))].filter((f) => !installed.has(f) && !this.embeddable(f)).sort() };
   }
   view(record: SavedDesign, documentKey: string) {
     return {
@@ -823,8 +831,30 @@ export class DocumentService {
   }
   // The bundled Noto Sans, for text Helvetica can't write.
   private async unicodeFont(): Promise<Uint8Array | null> {
-    for (const dir of this.cfg.fontPaths) { try { return new Uint8Array(await readFile(join(dir, "NotoSans-Regular.ttf"))); } catch { /* not in this folder */ } }
+    const path = this.fontPath("NotoSans-Regular.ttf");
+    return path ? new Uint8Array(await readFile(path)) : null;
+  }
+  // A bundled font file by its name in fonts/, if the plugin has it.
+  private fontPath(name: string): string | null {
+    for (const dir of this.cfg.fontPaths) if (existsSync(join(dir, name))) return join(dir, name);
     return null;
+  }
+  // Whether Word files can carry a family: a bundled font whose files are here.
+  embeddable(family: string): boolean {
+    const regular = bundledFont(family)?.faces.regular;
+    return !!regular && !!this.fontPath(fontFile(regular[0]));
+  }
+  // The bundled faces a Word document's text uses, for embedFonts: bold and
+  // italic faces only when some of its text is bold or italic.
+  private async bundledFaces(doc: NativeDocument): Promise<EmbeddedFace[]> {
+    const { families, bold, italic } = usedFonts(doc), faces: EmbeddedFace[] = [];
+    for (const family of families) {
+      for (const [face, [path]] of Object.entries(bundledFont(family)?.faces ?? {}) as [FontFace, [string, string]][]) {
+        const needed = { regular: true, bold, italic, bold_italic: bold && italic }[face], file = needed ? this.fontPath(fontFile(path)) : null;
+        if (file) faces.push({ family, face, data: await readFile(file) });
+      }
+    }
+    return faces;
   }
 
   // ---------------------------------------------------------------------------
