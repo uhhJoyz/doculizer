@@ -125,6 +125,17 @@ test("header, footer, page numbers, page setup and images are compared; added im
   assert.deepEqual(context.images.map((i) => i.bytes), [pasted], "the caller writes the added image into the image folder");
 });
 
+test("a picture anchored in the heading that leads its wrap: heading edits map to the heading, picture edits to the image block", () => {
+  const steps = documentSchema.parse({ ...spec, blocks: [{ type: "image", path: "/icon.png", alt: "Icon", width_pct: 20 }, { type: "heading", level: 2, text: "Step one" }, { type: "paragraph", text: "Do this first." }] });
+  const png = Buffer.from("89504e470d0a1a0a0000000d4948445200000001000000010806000000", "hex");
+  const base = native(editableDocument(steps, [{ data: png, w: 97.5, h: 97.5 }])), edit = clone(base);
+  replaceText(edit as never, "Step one", "First step");
+  const heading = para(edit, "First step");
+  heading.objects = heading.objects!.map((o) => o.type === "image" ? { ...o, w: 73.1, h: 73.1 } : o);
+  const { changes } = wordDocumentChanges(base, edit, { ...ctx(), design: { kind: "document", spec: steps } });
+  assert.deepEqual(changes.map((c) => [c.what, c.where, c.after ?? (c.detail as { width_pct?: number }).width_pct]), [["image", { block: 0 }, 15], ["text", { block: 1 }, "First step"]], JSON.stringify(changes));
+});
+
 test("a Typst design's Word copy: text boxes by place, mapped to the Typst lines that place the words; shapes and tables by page", () => {
   const box = (story: number, x: number, y: number) => ({ type: "shape", kind: "textBox", w: 200, h: 20, float: { x, y }, story });
   const base: Native = {

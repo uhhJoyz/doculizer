@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { dimensions, resolvePalette, spans, tableHeaderText, WRAP_GAP, wrappedBlocks, type DocumentSpec, type RichText } from "./model.js";
+import { dimensions, resolvePalette, spans, tableHeaderText, WRAP_GAP, wrapSide, type DocumentSpec, type RichText } from "./model.js";
 import type { LaidOutPage } from "./word-layout.js";
 
 type Props = Record<string, unknown>;
@@ -73,10 +73,19 @@ export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): N
   doc.numbering = { abstracts: [], nums: [] };
   doc.media = {};
   let listId = 0, image = 0;
+  // A square-wrapped picture waiting for the heading that leads its run.
+  let pending: { picture: Props; place: string } | null = null;
   const border = (color: string, width: number) => ({ style: "single", width, color });
   for (const [i, b] of d.blocks.entries()) {
     switch (b.type) {
-      case "heading": doc.body.push(anchored(paragraph(b.text, d, { style: `Heading${b.level}` }), `${i}`)); break;
+      case "heading": {
+        const heading = paragraph(b.text, d, { style: `Heading${b.level}` });
+        // The picture's bookmark follows the heading's, so the paragraph still maps
+        // to the heading, and edits to the picture to its image block (edits.ts).
+        doc.body.push(anchored(pending ? anchored({ ...heading, text: `\ufffc${heading.text}`, runs: [{ len: 3 }, ...heading.runs], objects: [pending.picture] }, pending.place) : heading, `${i}`));
+        pending = null;
+        break;
+      }
       case "paragraph": doc.body.push(anchored(paragraph(b.text, d, { align: b.align ?? "left" }), `${i}`)); break;
       case "list": {
         const id = ++listId;
@@ -116,19 +125,24 @@ export function editableDocument(d: DocumentSpec, images: RasterImage[] = []): N
         if (!raster) throw new Error("Missing raster for an image block");
         const media = `image-${image}.png`, picture = { type: "image", media, w: raster.w, h: raster.h, alt: b.alt };
         doc.media[media] = raster.data.toString("base64");
-        if (wrappedBlocks(d.blocks, i)) {
-          // The same paragraphs and lists as in the PDF follow, and Word wraps them
-          // natively. A floating one-cell table keeps a caption, as editable text,
-          // with its picture; its dist is [left, top, right, bottom] in points.
-          const left = b.wrap === "left", hAlign = left ? "start" : "end";
+        const side = wrapSide(d.blocks, i);
+        if (side) {
+          // The same heading, paragraphs and lists as in the PDF follow, and Word
+          // wraps them natively. A floating one-cell table keeps a caption, as
+          // editable text, with its picture; its dist is [left, top, right, bottom] in points.
+          const left = side === "left", hAlign = left ? "start" : "end";
           if (b.caption) doc.body.push({ kind: "table", grid: [raster.w], props: { width: raster.w, fixed: true, cellMargins: [0, 0, 0, 0], float: { hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign, dist: left ? [0, 0, WRAP_GAP, 6] : [WRAP_GAP, 0, 0, 6] } },
             rows: [{ props: { cantSplit: true }, cells: [{ props: { width: raster.w, span: 1 }, blocks: [
               anchored({ kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", spaceAfter: 4, lineSpacing: { rule: "multiple", value: 1 } }, objects: [picture] }, `${i}`),
               anchored(paragraph(b.caption, d, { spaceAfter: 0 }, { size: size * 0.85, color: p.muted }), `${i}_cap`),
             ] }] }] });
-          // Otherwise a picture with square wrap, anchored to an empty one-point paragraph.
-          else doc.body.push(anchored({ kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", spaceAfter: 0, lineSpacing: { rule: "exactly", value: 1 } },
-            objects: [{ ...picture, float: { wrap: "square", wrapText: left ? "right" : "left", hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign, dist: WRAP_GAP, distTop: 0, distBottom: 6 } }] }, `${i}`));
+          else {
+            // Otherwise a picture with square wrap, anchored to the heading leading its
+            // run, so it starts level with the heading, or to an empty one-point paragraph.
+            const square = { ...picture, float: { wrap: "square", wrapText: left ? "right" : "left", hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign, dist: WRAP_GAP, distTop: 0, distBottom: 6 } };
+            if (d.blocks[i + 1]?.type === "heading") pending = { picture: square, place: `${i}` };
+            else doc.body.push(anchored({ kind: "para", text: "\ufffc", runs: [{ len: 3 }], props: { style: "Normal", spaceAfter: 0, lineSpacing: { rule: "exactly", value: 1 } }, objects: [square] }, `${i}`));
+          }
           break;
         }
         const align = b.wrap === "left" || b.wrap === "right" ? b.wrap : b.align;

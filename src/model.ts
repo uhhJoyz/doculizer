@@ -26,9 +26,10 @@ export const spanSchema = z.object({
 export const richTextSchema = z.union([text, z.array(spanSchema).min(1).max(200)]);
 export type RichText = z.infer<typeof richTextSchema>;
 const align = z.enum(["left", "center", "right", "justify"]);
-// Narrower leaves no useful picture; wider leaves too little room for text beside it.
-// The gap between a wrapped image and its text is in points, for PDF and Word alike.
-export const WRAP_WIDTH = { min: 20, max: 60 }, WRAP_GAP = 12;
+// Narrower is a mark rather than a picture; wider leaves too little room for text
+// beside it. The gap between a wrapped image and its text is in points, for PDF
+// and Word alike.
+export const WRAP_WIDTH = { min: 12, max: 60 }, WRAP_GAP = 12;
 export const blockSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("heading"), level: z.number().int().min(1).max(3), text: richTextSchema }).strict(),
   z.object({ type: z.literal("paragraph"), text: richTextSchema, align: align.optional() }).strict(),
@@ -43,22 +44,34 @@ export const blockSchema = z.discriminatedUnion("type", [
     path: z.string().min(1).max(1000).describe("Absolute path of a PNG, JPEG or SVG file on this computer, such as a VectorCraft export in image_folder"),
     alt: text.min(1).max(500).describe("What the image shows, for readers who cannot see it"),
     caption: text.max(500).optional(),
-    width_pct: z.number().min(10).max(100).default(100).describe(`Width as a percentage of the text column; height follows the image's aspect ratio. ${WRAP_WIDTH.min}-${WRAP_WIDTH.max} when wrapped`),
+    width_pct: z.number().min(10).max(100).default(100).describe(`Width as a percentage of the text column; height follows the image's aspect ratio. ${WRAP_WIDTH.min}-${WRAP_WIDTH.max} wraps text around it (auto); size it so the image is about as tall as its text (image_layout suggests a width)`),
     align: z.enum(["left", "center", "right"]).default("center").describe("Position of an image that text does not wrap around"),
-    wrap: z.enum(["none", "left", "right"]).default("none").describe("Put the image on this side and flow the following paragraphs and lists beside it, continuing full width below it. Use for images that don't need the full column"),
+    wrap: z.enum(["auto", "none", "left", "right"]).default("auto").describe(`Text wrap. auto (default): an image ${WRAP_WIDTH.min}-${WRAP_WIDTH.max}% wide that is followed by text wraps on the right; otherwise it sits on its own line, placed by align. left or right: that side. none: never wrap. The text beside it is one heading directly after the image (optional), then the paragraphs and lists after that; whatever doesn't fit beside it continues full width below it`),
   }).strict(),
 ]);
 export const MAX_IMAGES = 30;
-// Text wraps beside an image only from the paragraphs and lists that directly
-// follow it; any other block (heading, table, callout, page break, image...)
-// ends the run and starts below the image. Returns how many blocks wrap; 0 also
-// for unwrapped images and for designs saved before wrapping existed.
+// Text wraps beside an image from the blocks directly after it: at most one
+// heading, which then sits beside the image too, then the paragraphs and lists
+// that follow; any other block (another heading, a table, callout, page break,
+// image...) ends the run and starts below the image. A heading with no paragraph
+// or list after it doesn't wrap alone. Returns how many blocks wrap: 0 for images
+// on their own line, also for designs saved before wrapping existed (no wrap).
 export function wrappedBlocks(blocks: readonly Block[], index: number): number {
   const image = blocks[index];
-  if (image?.type !== "image" || (image.wrap !== "left" && image.wrap !== "right")) return 0;
-  let n = 0;
+  if (image?.type !== "image") return 0;
+  if (image.wrap === "auto" ? image.width_pct < WRAP_WIDTH.min || image.width_pct > WRAP_WIDTH.max : image.wrap !== "left" && image.wrap !== "right") return 0;
+  const head = blocks[index + 1]?.type === "heading" ? 1 : 0;
+  let n = head;
   while (blocks[index + 1 + n]?.type === "paragraph" || blocks[index + 1 + n]?.type === "list") n++;
-  return n;
+  return n > head ? n : 0;
+}
+// The side a wrapped image sits on; null when it sits on its own line. auto is
+// always right: the text keeps the column's left edge, so headings and paragraphs
+// beside images line up with the rest, and alternating sides stays a deliberate
+// choice (explicit left and right).
+export function wrapSide(blocks: readonly Block[], index: number): "left" | "right" | null {
+  const image = blocks[index];
+  return image?.type === "image" && wrappedBlocks(blocks, index) ? image.wrap === "left" ? "left" : "right" : null;
 }
 const documentBaseSchema = z.object({
   title: text.min(1).max(300), subtitle: text.max(600).optional(),
@@ -85,7 +98,7 @@ function validateDocument(d: { blocks: z.infer<typeof blockSchema>[] }, ctx: z.R
       if (b.rows.some((r) => r.length !== b.headers.length)) ctx.addIssue({ code: "custom", path: ["blocks", i, "rows"], message: "Every row must match the header's column count" });
       if (b.widths && b.widths.length !== b.headers.length) ctx.addIssue({ code: "custom", path: ["blocks", i, "widths"], message: "Widths must match the column count" });
     }
-    if (b.type === "image" && b.wrap !== "none" && (b.width_pct < WRAP_WIDTH.min || b.width_pct > WRAP_WIDTH.max)) ctx.addIssue({ code: "custom", path: ["blocks", i, "width_pct"], message: `An image with text wrapped around it needs width_pct between ${WRAP_WIDTH.min} and ${WRAP_WIDTH.max}` });
+    if (b.type === "image" && (b.wrap === "left" || b.wrap === "right") && (b.width_pct < WRAP_WIDTH.min || b.width_pct > WRAP_WIDTH.max)) ctx.addIssue({ code: "custom", path: ["blocks", i, "width_pct"], message: `An image with text wrapped around it needs width_pct between ${WRAP_WIDTH.min} and ${WRAP_WIDTH.max}; use wrap auto or none for a wider one` });
   }
   if (d.blocks.filter((b) => b.type === "image").length > MAX_IMAGES) ctx.addIssue({ code: "custom", path: ["blocks"], message: `At most ${MAX_IMAGES} images per document` });
   if (JSON.stringify(d).length > 180000) ctx.addIssue({ code: "custom", message: "Document exceeds the 180,000-character budget" });

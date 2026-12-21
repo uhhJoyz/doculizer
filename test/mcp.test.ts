@@ -31,6 +31,7 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     assert.deepEqual(pageTool.inputSchema.required, ["page"], "document_key is one of the alternative page sources");
     assert.deepEqual(pageTool.outputSchema?.required?.sort(), ["crop", "page", "page_count", "page_height", "page_width", "scale"]);
     assert.match(tools.tools.find((t) => t.name === "design_document")!.description!, /page_count[\s\S]*get_page_preview/);
+    assert.match(tools.tools.find((t) => t.name === "design_document")!.description!, /wrap by default[\s\S]*image_layout[\s\S]*blank band[\s\S]*suggested_width_pct/);
     assert.equal(tools.tools.find((t) => t.name === "design_document")?.annotations?.readOnlyHint, false);
     const exportTool = tools.tools.find((t) => t.name === "export_docx")!;
     assert.equal(exportTool.annotations?.idempotentHint, true);
@@ -122,6 +123,13 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
     assert.equal(design.page_count, 2);
     assert.match(String(design.preview), /^Page 1 of 2 shown\. Before delivering, check page 2 with get_page_preview/);
     assert.equal((designed.content as { data?: string }[])[1]!.data, pages[0]!.toString("base64"));
+    assert.equal(design.image_layout, undefined, "no images, no image_layout");
+    // With images, the result reports how each was laid out, and the preview note puts its warnings first.
+    const imageLayout = { images: [{ block: 0, page: 1, width_pct: 28, width_pt: 136.4, height_pt: 136.4, wrapped: true, side: "right" as const, text_blocks: [1, 2] as [number, number], text_beside_pt: 80, blank_band_pt: 56.4, text_continues_below: false, suggested_width_pct: 17 }], warnings: ["Blank band of 56 pt beside the image at block 0: use width_pct 17 so it is about as tall as its text or add text beside it."] };
+    service.design = async () => ({ record, documentKey, imageLayout });
+    const laid = (await client.callTool({ name: "design_document", arguments: { document: { title: "Icons", blocks: [{ type: "paragraph", text: "body" }] } } })).structuredContent as Record<string, unknown>;
+    assert.deepEqual(laid.image_layout, imageLayout);
+    assert.match(String(laid.preview), /^image_layout has 1 warning\(s\): fix them and design again \(replaces\) before delivering\. Page 1 of 2 shown/);
     const hiDpi = new DocumentService({ ...cfg, dpi: 300 });
     await assert.rejects(hiDpi.pagePreview(hiDpi.designPages(record), 1, undefined, 2), /scale can be at most 1.92/);
   } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }

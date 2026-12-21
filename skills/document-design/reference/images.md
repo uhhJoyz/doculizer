@@ -25,14 +25,15 @@ Follow these steps, in order, for every image.
 | Purpose | Aspect ratio |
 | --- | --- |
 | Logo, icon, badge | 1:1 |
-| Banner or header strip | 3:1 to 4:1 |
+| Step or spot illustration beside a heading and its text | 1:1 to 4:3 |
+| Banner or header strip (one per document at most) | 3:1 to 4:1 |
 | Hero or cover image | 16:9 or 3:2; full-page art uses the page's own ratio (A4 1:1.41, Letter 1:1.29, inverted in landscape) |
 | Portrait, headshot, single character | 4:5 |
 | Side image with text wrapped around it | 1:1 to 3:4 |
 | Chart or graph | 4:3 or 16:9 |
 | Diagram, flowchart, map, timeline | Sized to its content, without empty margins |
 
-The VectorCraft artboard (`file.new` `width`/`height`), or the size you request from built-in generation (the closest it offers), uses that ratio. Never stretch an image to fit: the PDF and Word keep each image's proportions, so change its `width_pct` or its placement, not its shape. If a user's own image has a ratio that doesn't suit its purpose, place it unchanged and tell them.
+The VectorCraft artboard (`file.new` `width`/`height`), or the size you request from built-in generation (the closest it offers), uses that ratio. Draw each illustration at its content's own aspect ratio, filling the artboard: never a mostly-empty decorative strip around a small subject (a 530×74 band with an icon in the middle wastes the page; draw the icon square instead). Never stretch an image to fit: the PDF and Word keep each image's proportions, so change its `width_pct` or its placement, not its shape. If a user's own image has a ratio that doesn't suit its purpose, place it unchanged and tell them.
 
 ### 2. Draw it, then look at it
 
@@ -61,12 +62,16 @@ An answer you are not certain of counts as a failure: fix the image and repeat s
 
 ### 5. Place it with its text, then check the page
 
-Add one `image` block per image: absolute `path`, `alt` (what it shows, for readers who can't see it), optional `caption`, `width_pct` of the text column (default 100) and either `wrap` or `align`. The design keeps its own copy of each file; to change an image, export it again and render a new revision with `design_document`.
+Add one `image` block per image: absolute `path`, `alt` (what it shows, for readers who can't see it), optional `caption`, `width_pct` of the text column (default 100), `wrap` (default `auto`) and `align`. The design keeps its own copy of each file; to change an image, export it again and render a new revision with `design_document`.
 
-- Put the image block immediately before the paragraph that refers to it (for a wrapped image) or right after it, never on a different page from its text.
-- **Wrap text around it where possible.** For an image that doesn't need the full column (a logo, portrait, side illustration, icon or small chart), set `wrap: "left"` or `"right"` (the image's side) and `width_pct` between 20 and 60. The paragraphs and lists that directly follow it flow beside it, then continue full width below it. The next heading, table, callout, quote, divider, page break or image ends the wrap and starts below the image, so give it enough text after it to fill the space beside it. A wrapped image never splits from its text: if it doesn't fit on the page, both move to the next one. In Word the picture floats with square wrapping (a captioned one floats in a one-cell table with its caption).
-- Use `wrap: "none"` (the default) with `align` for banners, hero images, wide charts and diagrams, at the width their content needs. An unwrapped image can't break across pages, so one taller than the space left moves to the next page and leaves a gap.
+- **Text wraps around images by default.** Give every image that doesn't need the full column (a logo, portrait, side or spot illustration, icon, small chart) a `width_pct` between 12 and 60: with `wrap: "auto"` (the default) it sits on the right and its text flows beside it. Choose a side with `wrap: "left"` or `"right"`; `"none"` keeps an image on its own line. Full-width images (over 60%) are for one hero or cover image, wide charts and diagrams, at the width their content needs: never one per section or step.
+- **What wraps beside it** is the run of blocks directly after the image: one heading, if it comes first, then the paragraphs and lists after that. Whatever doesn't fit beside the image continues full width below it. The next heading, table, callout, quote, divider, page break or image ends the run and starts below the image. So put the image block immediately before the text it illustrates: before its section's or step's heading when the heading should sit beside it, or right after the heading, before the paragraphs. A wrapped image never splits from its text: if it doesn't fit on the page, both move to the next one. In Word the picture floats with square wrapping, anchored in the heading that leads its run (a captioned one floats in a one-cell table with its caption).
+- **Step-by-step guides, how-tos and checklists:** one square-ish spot illustration per step (1:1 to 4:3, drawn at that ratio), placed before the step's heading so it sits beside the heading and the step's text, at about 15–25% wide. For a playful layout, if the style calls for it, alternate the sides with explicit `"right"` and `"left"`.
+- **Size it to its text.** A wrapped image should be about as tall as the text beside it. Taller leaves a blank band beside it before the next block starts below the image.
+- Use `wrap: "none"` with `align` only for an image that must stand alone. An unwrapped image can't break across pages, so one taller than the space left moves to the next page and leaves a gap.
 - Captions stay with their image, below it.
+
+**Read `image_layout` after every `design_document`.** It lists each image block's page, size, whether it `wrapped` and on which `side`; for a wrapped image the height of the text beside it (`text_beside_pt`), the `blank_band_pt` between that text's end and the image's bottom, and `suggested_width_pct` when the image is taller than all of its text. Fix every blank band taller than about one line and every warning (blank bands, a narrow image left unwrapped, wide strips between headings and their text): use `suggested_width_pct`, add or move text, or move the image (above its heading, so the heading joins the run), then design again with `replaces` until no warning is left.
 
 Then look at every page the image lands on with `get_page_preview`, and zoom in on the image and its surroundings: pass `region` (a rectangle in pixels of the full page image, `page_width` x `page_height`) and `scale` 2 to 4. Check for large gaps, overlaps, cut-off parts, and the wrap: lines beside the image are not cramped to a few words, there is no blank band beside or below it, its caption sits under it, and the image is still clear at its placed size. Fix with `width_pct`, `wrap` or the block's position and design again.
 

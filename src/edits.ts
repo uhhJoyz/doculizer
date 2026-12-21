@@ -446,7 +446,9 @@ function paraChanges(b: Para, e: Para, where: Where, spec: DocumentSpec | null, 
     const ok = !spec || (block?.type === "paragraph" && !where.part);
     out.push({ type: "changed", what: "alignment", where, detail: { before: b.align ?? "left", after: e.align ?? "left" }, representable: ok, ...ok ? {} : { reason: "Only paragraphs (and images, through their align) have their own alignment in the design." } });
   }
-  out.push(...imageChanges(b.images, e.images, where, spec, ctx));
+  // A heading leading a wrapped image's run holds that image, under the image's own bookmark.
+  const pictured = spec && b.anchors.map(anchorPlace).find((w) => w?.block !== undefined && !w.part && spec.blocks[w.block]?.type === "image");
+  out.push(...imageChanges(b.images, e.images, pictured || where, spec, ctx));
   return out;
 }
 const commonPrefix = (a: string, b: string) => { let k = 0; while (k < a.length && k < b.length && a[k] === b[k]) k++; return k; };

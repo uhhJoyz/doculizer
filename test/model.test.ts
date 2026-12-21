@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { documentSchema, dimensions, resolvePalette, wrappedBlocks, type Block } from "../src/model.js";
-import { makeTypst, quote } from "../src/typst.js";
+import { documentSchema, dimensions, resolvePalette, wrappedBlocks, wrapSide, type Block } from "../src/model.js";
+import { imageLayout, makeTypst, quote } from "../src/typst.js";
 import { editableDocument, type NativePara, type NativeTable } from "../src/wordcraft.js";
 import { sample } from "./helpers.js";
 
@@ -63,7 +63,7 @@ test("subscript and superscript spans render with Typst sub/super and WordCraft 
 
 test("image blocks need a path and alt text, have bounded width and count, and render in Typst and Word", () => {
   const image = { type: "image", path: "/pictures/logo.svg", alt: "Library logo" };
-  assert.deepEqual(documentSchema.parse({ ...sample(), blocks: [image] }).blocks[0], { ...image, width_pct: 100, align: "center", wrap: "none" });
+  assert.deepEqual(documentSchema.parse({ ...sample(), blocks: [image] }).blocks[0], { ...image, width_pct: 100, align: "center", wrap: "auto" });
   for (const bad of [{ ...image, alt: "" }, { type: "image", path: "/x.png" }, { ...image, path: "" }, { ...image, width_pct: 5 }, { ...image, width_pct: 120 }, { ...image, align: "justify" }, { ...image, extra: 1 }]) {
     assert.equal(documentSchema.safeParse({ ...sample(), blocks: [bad] }).success, false, JSON.stringify(bad));
   }
@@ -83,12 +83,14 @@ test("image blocks need a path and alt text, have bounded width and count, and r
   assert.throws(() => editableDocument(spec), /Missing raster/);
 });
 
-test("wrapped images: wrap values, width bounds, which blocks wrap, meander in Typst, anchored or floating pictures in Word", () => {
+test("wrapped images: wrap values, width bounds, auto wrap, heading-led runs, meander in Typst, anchored or floating pictures in Word", () => {
   const image = { type: "image", path: "/pictures/map.svg", alt: "Route map", width_pct: 40, wrap: "left" };
-  for (const bad of [{ ...image, wrap: "both" }, { ...image, width_pct: 19 }, { ...image, width_pct: 61 }, { ...image, width_pct: undefined }]) {
+  for (const bad of [{ ...image, wrap: "both" }, { ...image, width_pct: 11 }, { ...image, width_pct: 61 }, { ...image, width_pct: undefined }]) {
     assert.equal(documentSchema.safeParse({ ...sample(), blocks: [bad] }).success, false, JSON.stringify(bad));
   }
-  assert.ok(documentSchema.safeParse({ ...sample(), blocks: [{ ...image, wrap: "none", width_pct: 100 }] }).success, "unwrapped images keep the full width range");
+  for (const ok of [{ ...image, wrap: "none", width_pct: 100 }, { ...image, wrap: "auto", width_pct: 10 }, { ...image, wrap: "auto", width_pct: 100 }, { ...image, width_pct: 12 }]) {
+    assert.ok(documentSchema.safeParse({ ...sample(), blocks: [ok] }).success, `auto and none keep the full width range; wrapped images may be 12% (${JSON.stringify(ok)})`);
+  }
   const spec = documentSchema.parse({ ...sample(), blocks: [
     { type: "paragraph", text: "Intro" },
     { ...image, caption: '"Map" #panic()' },
@@ -96,35 +98,91 @@ test("wrapped images: wrap values, width bounds, which blocks wrap, meander in T
     { type: "heading", level: 2, text: "Next" },
     { ...image, path: "/b.png", alt: "B", wrap: "right", width_pct: 30 }, { type: "paragraph", text: "Wraps too", align: "center" },
     { ...image, path: "/c.png", alt: "C", wrap: "right", width_pct: 30 }, { type: "heading", level: 2, text: "End" },
+    { type: "image", path: "/d.svg", alt: "Step icon", width_pct: 15 }, { type: "heading", level: 3, text: "Step one" }, { type: "paragraph", text: "Step text" },
+    { type: "image", path: "/e.png", alt: "Wide" }, { type: "paragraph", text: "After a wide image" },
   ] });
-  assert.deepEqual(spec.blocks.map((_, i) => wrappedBlocks(spec.blocks, i)), [0, 2, 0, 0, 0, 1, 0, 0, 0]);
+  // A run: one heading directly after the image (optional), then paragraphs and lists; a heading alone doesn't wrap.
+  assert.deepEqual(spec.blocks.map((_, i) => wrappedBlocks(spec.blocks, i)), [0, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0]);
+  assert.deepEqual(spec.blocks.map((_, i) => wrapSide(spec.blocks, i)).filter(Boolean), ["left", "right", "right"], "auto wraps on the right");
+  const auto = (extra: object, after: Block[] = [{ type: "paragraph", text: "x" }]) => documentSchema.parse({ ...sample(), blocks: [{ type: "image", path: "/a.png", alt: "A", ...extra }, ...after] }).blocks;
+  assert.equal(wrappedBlocks(auto({ width_pct: 60 }), 0), 1);
+  for (const [extra, after] of [[{ width_pct: 61 }], [{ width_pct: 11 }], [{ width_pct: 30, wrap: "none" }], [{ width_pct: 30 }, [{ type: "heading", level: 2, text: "h" }, { type: "table", headers: ["a"], rows: [["b"]] }]], [{ width_pct: 30 }, [{ type: "callout", text: "c" }]]] as [object, Block[]?][]) {
+    assert.equal(wrappedBlocks(auto(extra, after), 0), 0, JSON.stringify([extra, after]));
+  }
   const legacy = { type: "image", path: "/old.png", alt: "Saved before wrapping existed", width_pct: 40, align: "left" } as unknown as Block;
-  assert.equal(wrappedBlocks([legacy, { type: "paragraph", text: "x" }], 0), 0);
+  assert.equal(wrappedBlocks([legacy, { type: "paragraph", text: "x" }], 0), 0, "designs saved before wrapping existed keep their images unwrapped");
 
-  const typ = makeTypst(spec, ["image-1.svg", "image-2.png", "image-3.png"]);
-  assert.ok(typ.startsWith('// Generated by Doculizer. Text is data, not executable markup.\n#import "@doculizer/meander:0.4.6"\n'));
+  const typ = makeTypst(spec, ["image-1.svg", "image-2.png", "image-3.png", "image-4.svg", "image-5.png"]);
+  assert.ok(typ.startsWith('// Generated by Doculizer. Text is data, not executable markup.\n#import "@doculizer/meander:0.4.6"\n#let doculizer-wrap(id, pct, art, caption, head, flow, left: false) = context {\n  let column = 487.276pt\n'), typ);
   assert.ok(!makeTypst(sample()).includes("meander"), "documents without wrapped images import nothing");
-  // A4 with 54 pt margins: a 487.276 pt column; 40% is 194.91 pt, leaving 280.366 pt beside it after the 12 pt gap.
-  assert.ok(typ.includes(`let picture = block(width: 194.91pt, { image("image-1.svg", width: 100%, alt: "Route map"); v(4pt); text(size: 9.35pt, fill: rgb("#506975"), ${quote('"Map" #panic()')}) })`), typ);
-  assert.ok(typ.includes('meander.internals.fill-box((width: 280.366pt, height: (measure(picture).height + 0.5em).to-absolute()), { set par(spacing: 1.2em); par(justify: true, text("Beside")); list(tight: false, spacing: 8pt, text("a"), text("b")) }, size: (width: 487.276pt, height: 733.89pt))'), typ);
-  assert.ok(typ.includes("block(breakable: false, grid(columns: (194.91pt, 12pt, 280.366pt), picture, [], beside))\n  below"));
-  assert.ok(typ.includes('{ set par(spacing: 1.2em); align(center, par(text("Wraps too"))) }'));
-  assert.ok(/block\(breakable: false, grid\(columns: \([\d.]+pt, 12pt, [\d.]+pt\), beside, \[\], picture\)\)/.test(typ), "a right-wrapped image is the last column");
+  // A4 with 54 pt margins: a 487.276 pt column and 733.89 pt of page height for meander.
+  assert.ok(typ.includes("size: (width: column, height: 733.89pt))"));
+  assert.ok(typ.includes(`#doculizer-wrap(1, 40, image("image-1.svg", width: 100%, alt: "Route map"), text(size: 9.35pt, fill: rgb("#506975"), ${quote('"Map" #panic()')}), none, { par(justify: true, text("Beside")); list(tight: false, spacing: 8pt, text("a"), text("b")) }, left: true)`), typ);
+  assert.ok(typ.includes('#doculizer-wrap(5, 30, image("image-2.png", width: 100%, alt: "B"), none, none, { align(center, par(text("Wraps too"))) })'), "a right-wrapped image");
+  assert.ok(typ.includes('#doculizer-wrap(9, 15, image("image-4.svg", width: 100%, alt: "Step icon"), none, heading(level: 3, text("Step one")), { par(text("Step text")) })'), "the leading heading goes beside the image, never split");
+  assert.equal(typ.split('text("Step one")').length, 2, "the heading is emitted once, beside its image");
   assert.ok(!/locate|here\(\)|state\(/.test(typ), "no introspection: any number of wrapped images converge in one layout pass");
-  assert.ok(typ.includes('#block(width: 100%, breakable: false, align(right, { image("image-3.png", width: 30%, alt: "C") }))'), "no text to wrap: the image sits on its side");
+  assert.ok(typ.includes('#context block(width: 100%, breakable: false, { [#metadata((block: 7, width: 146.183, height: measure(image("image-3.png", width: 146.183pt)).height.pt())) <doculizer-image>]; align(right, { image("image-3.png", width: 30%, alt: "C") }) })'), "no text to wrap: the image sits on its side, measured");
+  assert.ok(typ.includes('align(center, { image("image-5.png", width: 100%, alt: "Wide") })'), "auto at full width: centered on its own line");
   assert.equal(typ.split('text("Beside")').length, 2, "wrapped blocks are emitted once, beside the image");
   assert.ok(typ.indexOf('text("Beside")') < typ.indexOf('#heading(level: 2, text("Next"))'));
+  assert.ok(typ.includes("images: query(<doculizer-image>).map(m => m.value + (page: m.location().page()))"), "every image's measured layout comes back with its page");
 
   const raster = (w: number) => ({ data: Buffer.from(`png-${w}`), w, h: w / 2 });
-  const body = editableDocument(spec, [raster(194.9), raster(146.2), raster(146.2)]).body;
-  assert.deepEqual(body.map((b) => b.kind === "para" ? b.text.replace(/^\ufffc\ufffc/, "") : b.kind), ["Project brief", "Intro", "table", "Beside", "a", "b", "Next", "\ufffc", "Wraps too", "\ufffc", "End"]);
-  assert.deepEqual(body.map((b) => b.kind === "para" ? b.objects?.[0]?.name : "table"), ["_Dz_title", "_Dz_0", "table", "_Dz_2", "_Dz_3_i0", "_Dz_3_i1", "_Dz_4", "_Dz_5", "_Dz_6", "_Dz_7", "_Dz_8"], "every paragraph names its place in the spec");
+  const body = editableDocument(spec, [raster(194.9), raster(146.2), raster(146.2), raster(73.1), raster(487.3)]).body;
+  assert.deepEqual(body.map((b) => b.kind === "para" ? b.text.replace(/^\ufffc+/, "") : b.kind), ["Project brief", "Intro", "table", "Beside", "a", "b", "Next", "", "Wraps too", "", "End", "Step one", "Step text", "", "After a wide image"]);
+  assert.deepEqual(body.map((b) => b.kind === "para" ? b.objects?.filter((o) => o.type === "bookmarkStart").map((o) => o.name).join(" ") : "table"), ["_Dz_title", "_Dz_0", "table", "_Dz_2", "_Dz_3_i0", "_Dz_3_i1", "_Dz_4", "_Dz_5", "_Dz_6", "_Dz_7", "_Dz_8", "_Dz_10 _Dz_9", "_Dz_11", "_Dz_12", "_Dz_13"], "every paragraph names its place in the spec; a leading heading holds its image's place too");
   const table = body[2] as NativeTable;
   assert.deepEqual(table.props.float, { hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign: "start", dist: [0, 0, 12, 6] });
   assert.deepEqual(table.grid, [194.9]);
   const [picture, caption] = table.rows[0]!.cells[0]!.blocks as NativePara[];
   assert.deepEqual(picture!.objects!.slice(2), [{ type: "image", media: "image-1.png", w: 194.9, h: 97.45, alt: "Route map" }]);
   assert.equal(caption!.text, '\ufffc\ufffc"Map" #panic()');
-  assert.deepEqual((body[7] as NativePara).objects!.slice(2), [{ type: "image", media: "image-2.png", w: 146.2, h: 73.1, alt: "B", float: { wrap: "square", wrapText: "left", hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign: "end", dist: 12, distTop: 0, distBottom: 6 } }]);
+  const square = (media: string, w: number, alt: string) => ({ type: "image", media, w, h: w / 2, alt, float: { wrap: "square", wrapText: "left", hRel: "column", vRel: "paragraph", x: 0, y: 0, hAlign: "end", dist: 12, distTop: 0, distBottom: 6 } });
+  assert.deepEqual((body[7] as NativePara).objects!.slice(2), [square("image-2.png", 146.2, "B")]);
   assert.equal((body[9] as NativePara).props.align, "right"); assert.equal((body[9] as NativePara).objects![2]!.float, undefined);
+  // Heading-led run: the square-wrapped picture is anchored in the heading paragraph itself.
+  const step = body[11] as NativePara;
+  assert.equal(step.props.style, "Heading3");
+  assert.equal(step.text, "\ufffc".repeat(5) + "Step one");
+  assert.deepEqual(step.runs.slice(0, 3).map((r) => r.len), [6, 6, 3]);
+  assert.deepEqual(step.objects![4], square("image-4.png", 73.1, "Step icon"));
+  assert.equal((body[13] as NativePara).objects![2]!.float, undefined, "a full-width auto image is inline");
+});
+
+test("image_layout: sizes and sides, blank bands with suggested widths, narrow unwrapped images and wide strips", () => {
+  const icon = (extra: object = {}) => ({ type: "image", path: "/i.svg", alt: "Icon", width_pct: 28, ...extra });
+  const strip = { type: "image", path: "/s.svg", alt: "Strip", width_pct: 100 };
+  const para = { type: "paragraph", text: "Text" }, head = (text: string) => ({ type: "heading", level: 2, text });
+  const spec = documentSchema.parse({ ...sample(), blocks: [
+    head("One"), icon(), para, // 0-2: heading, then image and paragraph: the image can rise above the heading
+    icon(), head("Two"), para, // 3-5: heading-led run
+    head("Three"), strip, para, head("Four"), strip, para, // 6-11: two wide strips between headings and their text
+    icon({ wrap: "none" }), icon({ width_pct: 11, align: "left" }), // 12-13: narrow, not wrapped
+    icon({ wrap: "left", width_pct: 20 }), para, // 14-15
+  ] });
+  const measured = [
+    { block: 1, page: 1, width: 136.4, height: 136.4, picture: 136.4, text: 80.04, below: false, suggest: { width: 17, short: false } },
+    { block: 3, page: 1, width: 136.4, height: 136.4, picture: 136.4, text: 40, below: false, suggest: { width: 12, short: true } },
+    { block: 7, page: 1, width: 487.3, height: 74 }, { block: 10, page: 2, width: 487.3, height: 74 },
+    { block: 12, page: 2, width: 136.4, height: 136.4 }, { block: 13, page: 2, width: 53.6, height: 53.6 },
+    { block: 14, page: 2, width: 97.5, height: 97.5, picture: 97.5, text: 85, below: true, suggest: null },
+    { block: 2, page: 1, width: 1, height: 1 }, { nonsense: true }, null,
+  ];
+  const { images, warnings } = imageLayout(spec, measured);
+  assert.deepEqual(images.map((i) => [i.block, i.page, i.wrapped, i.side]), [[1, 1, true, "right"], [3, 1, true, "right"], [7, 1, false, "center"], [10, 2, false, "center"], [12, 2, false, "center"], [13, 2, false, "left"], [14, 2, true, "left"]], "entries only for image blocks");
+  assert.deepEqual(images[0], { block: 1, page: 1, width_pct: 28, width_pt: 136.4, height_pt: 136.4, wrapped: true, side: "right", text_blocks: [2, 2], text_beside_pt: 80, blank_band_pt: 56.4, text_continues_below: false, suggested_width_pct: 17 });
+  assert.deepEqual(images[1]!.text_blocks, [4, 5]);
+  assert.equal(images[6]!.blank_band_pt, 12.5); assert.equal(images[6]!.suggested_width_pct, undefined);
+  assert.deepEqual(warnings, [
+    "Blank band of 56 pt beside the image at block 1: use width_pct 17 so it is about as tall as its text, add text beside it or move the image above the heading at block 0 so that heading sits beside it too.",
+    "Blank band of 96 pt beside the image at block 3: its text is shorter than the image even at width_pct 12. Use width_pct 12 and add text beside it.",
+    "The image at block 12 is narrow (28%) but not wrapped: it leaves blank space on both sides. Wrap text around it (set wrap to auto) unless it stands alone on purpose, such as a logo or signature.",
+    "The image at block 13 is narrow (11%) but not wrapped: it leaves blank space beside it. Wrap text around it (make it at least 12% wide) unless it stands alone on purpose, such as a logo or signature.",
+    "2 wide strips (3:1 or wider, across the column) sit between headings and their text (blocks 7, 10), leaving white space and no wrap: draw a square-ish spot illustration of each subject instead (1:1 to 4:3, no empty margins) and place it before its heading so the heading and text wrap beside it.",
+  ]);
+  // A band up to one line of body text (11 pt x 1.25) is fine; text that continues below gets its own advice.
+  const below = imageLayout(spec, [{ block: 14, page: 2, width: 97.5, height: 97.5, picture: 97.5, text: 70, below: true, suggest: null }]).warnings;
+  assert.deepEqual(below, ["Blank band of 28 pt beside the image at block 14, where its text breaks to continue below the image: change width_pct by a few points so whole lines fill the space beside it."]);
+  assert.deepEqual(imageLayout(spec, "not a list"), { images: [], warnings: [] });
 });

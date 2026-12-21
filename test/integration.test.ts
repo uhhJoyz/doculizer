@@ -227,6 +227,101 @@ test("wrapped images: PDF text flows beside the image then full width below it; 
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 
+// Bounding boxes of one color, and rows with text ink in a column range, on a page image.
+const colorBox = (png: PNG, rgb: number[]) => {
+  let top = Infinity, bottom = -1, left = Infinity, right = -1;
+  for (let y = 0; y < png.height; y++) for (let x = 0; x < png.width; x++) {
+    const i = (y * png.width + x) * 4;
+    if (rgb.every((v, c) => Math.abs(png.data[i + c]! - v) < 6)) { top = Math.min(top, y); bottom = Math.max(bottom, y); left = Math.min(left, x); right = Math.max(right, x); }
+  }
+  return bottom < 0 ? null : { top, bottom, left, right };
+};
+const inkRows = (png: PNG, from: number, to: number, x0: number, x1: number) => {
+  const rows: number[] = [];
+  for (let y = from; y <= to; y++) for (let x = x0; x < x1; x++) {
+    const i = (y * png.width + x) * 4;
+    if (png.data[i]! + png.data[i + 1]! + png.data[i + 2]! < 300) { rows.push(y); break; }
+  }
+  return rows;
+};
+test("step guide: icons before their headings wrap beside heading and text by default; image_layout finds blank bands and its suggested widths remove them; Word anchors each icon in its heading", { skip: !enabled, timeout: 240000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  await service.init();
+  try {
+    const colors = [[166, 217, 205], [208, 200, 237], [249, 219, 144], [250, 200, 171]];
+    const icons = await Promise.all(colors.map(async (c, i) => {
+      const path = join(cfg.dataDir, `icon-${i + 1}.svg`), hex = `#${c.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+      await writeFile(path, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><rect x="4" y="4" width="112" height="112" rx="24" fill="${hex}"/><circle cx="60" cy="60" r="30" fill="#163B50"/></svg>`);
+      return path;
+    }));
+    const steps = [
+      ["1. Tell your care team about your health", "Tell the team about any health conditions, allergies, and past problems with sedation. Mention sleep apnea or if you might be pregnant."],
+      ["2. Check your medicines", "Ask what to take or skip, and when. List all your medicines, vitamins, and supplements. Check with the team before changing any doses."],
+      ["3. Follow your food and drink times", "Use the times your team gives you. Ask when to stop eating and drinking. Check which drinks are allowed. Ask about gum and candy if your instructions don't say."],
+      ["4. Line up your ride home", "Ask a trusted adult to take you home. Do not drive yourself home. Call the clinic early if you need help making a plan."],
+    ];
+    const guide = (widths: number[]) => ({ title: "Getting ready for sedation", page: { size: "letter" }, blocks: [
+      { type: "paragraph", text: "Sedation is medicine that helps you relax. Follow your care team's instructions." },
+      ...steps.flatMap(([heading, text], i) => [{ type: "image", path: icons[i], alt: `Step ${i + 1} icon`, width_pct: widths[i] }, { type: "heading", level: 2, text: heading }, { type: "paragraph", text }]),
+    ] });
+    const line = 11 * 1.25, px = cfg.dpi / 72;
+    const first = await service.design(guide([28, 28, 28, 28]));
+    const before = first.imageLayout!;
+    assert.deepEqual(before.images.map((i) => [i.block, i.wrapped, i.side, i.text_blocks]), [[1, true, "right", [2, 3]], [4, true, "right", [5, 6]], [7, true, "right", [8, 9]], [10, true, "right", [11, 12]]], "auto wraps on the right; the heading after each icon is part of its run");
+    assert.ok(before.images.every((i) => Math.abs(i.width_pt - 504 * 0.28) < 0.1 && Math.abs(i.height_pt - i.width_pt) < 0.1), "square icons measured at their laid-out size");
+    assert.ok(before.images.every((i) => i.blank_band_pt! > line && i.suggested_width_pct! >= 12 && i.suggested_width_pct! < 28), JSON.stringify(before.images));
+    assert.equal(before.warnings.length, 4);
+    for (const [k, w] of before.warnings.entries()) assert.match(w, new RegExp(`^Blank band of \\d+ pt beside the image at block ${before.images[k]!.block}: use width_pct ${before.images[k]!.suggested_width_pct} so it is about as tall as its text`));
+
+    // The agent applies the suggested widths: no band over a line left, in the query and on the page.
+    const fixed = await service.design(guide(before.images.map((i) => i.suggested_width_pct!)), { replaces: first.documentKey });
+    const after = fixed.imageLayout!;
+    assert.deepEqual(after.warnings, []);
+    assert.ok(after.images.every((i) => i.blank_band_pt! <= line), JSON.stringify(after.images));
+    const dir = service.store.dir(fixed.record.id), pages = new Map<number, PNG>();
+    for (const [k, placed] of after.images.entries()) {
+      if (!pages.has(placed.page)) pages.set(placed.page, PNG.sync.read(await readFile(join(dir, `page-${placed.page}.png`))));
+      const page = pages.get(placed.page)!, icon = colorBox(page, colors[k]!)!;
+      // The icon's rounded square is inset 4/120 of the image on each side.
+      assert.ok(icon && Math.abs(page.width - 54 * px - icon.right - (icon.right - icon.left) * 4 / 112) <= 2, `icon ${k + 1} sits at the right margin`);
+      const rows = inkRows(page, icon.top, icon.bottom, Math.round(54 * px), icon.left - Math.round(12 * px));
+      assert.ok(rows[0]! - icon.top <= 8 * px, `icon ${k + 1}: its heading starts level with it (${((rows[0]! - icon.top) / px).toFixed(1)} pt)`);
+      assert.ok(icon.bottom - rows.at(-1)! <= line * px, `icon ${k + 1}: its text runs to within a line of its bottom (${((icon.bottom - rows.at(-1)!) / px).toFixed(1)} pt)`);
+    }
+
+    // Word: each icon floats with square wrap, anchored in its heading paragraph, and WordCraft draws it beside the heading.
+    const { info } = await service.export(fixed.documentKey, "editable");
+    const xml = strFromU8(unzipSync(await readFile(join(dir, info.file)))["word/document.xml"]!);
+    for (const [k, [heading]] of steps.entries()) {
+      const para = xml.split("</w:p>").find((p) => p.includes(`descr="Step ${k + 1} icon"`))!;
+      assert.ok(para.includes('<w:pStyle w:val="Heading2"/>') && para.includes("<wp:anchor ") && para.includes('<wp:wrapSquare wrapText="left"/>') && para.includes(heading!.replace(/&/g, "&amp;")), `icon ${k + 1} anchored in its heading`);
+    }
+    await run(cfg.wordcraft, ["render", info.file, "word-1.png", "--page", "1", "--scale", String(px)], dir);
+    const word = PNG.sync.read(await readFile(join(dir, "word-1.png"))), icon = colorBox(word, colors[0]!)!;
+    const rows = inkRows(word, icon.top, icon.bottom, Math.round(54 * px), icon.left - Math.round(12 * px));
+    assert.ok(icon.left > word.width / 2 && rows.length && rows[0]! - icon.top <= 8 * px, `WordCraft puts the first icon beside its heading (${rows[0]! - icon.top} px)`);
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("image_layout warns about wide strips between headings and their text and about narrow images left unwrapped", { skip: !enabled, timeout: 180000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  await service.init();
+  try {
+    const strip = join(cfg.dataDir, "strip.svg"), mark = join(cfg.dataDir, "mark.svg");
+    await writeFile(strip, '<svg xmlns="http://www.w3.org/2000/svg" width="530" height="74" viewBox="0 0 530 74"><rect width="530" height="74" fill="#EAF4F5"/><circle cx="265" cy="37" r="20" fill="#087E8B"/></svg>');
+    await writeFile(mark, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#087E8B"/></svg>');
+    const { imageLayout } = await service.design({ title: "Strips", blocks: [
+      ...[1, 2, 3].flatMap((n) => [{ type: "heading", level: 2, text: `Step ${n}` }, { type: "image", path: strip, alt: `Strip ${n}`, width_pct: 100 }, { type: "paragraph", text: "Do this step calmly." }]),
+      { type: "image", path: mark, alt: "Mark", width_pct: 30, wrap: "none" }, { type: "paragraph", text: "After the mark." },
+    ] });
+    assert.deepEqual(imageLayout!.images.map((i) => [i.block, i.wrapped, i.side]), [[1, false, "center"], [4, false, "center"], [7, false, "center"], [9, false, "center"]]);
+    assert.ok(Math.abs(imageLayout!.images[0]!.height_pt - 487.276 * 74 / 530) < 0.2, `strip measured at ${imageLayout!.images[0]!.height_pt} pt`);
+    assert.equal(imageLayout!.warnings.length, 2, JSON.stringify(imageLayout));
+    assert.match(imageLayout!.warnings[0]!, /^The image at block 9 is narrow \(30%\) but not wrapped: it leaves blank space on both sides\. Wrap text around it \(set wrap to auto\)/);
+    assert.match(imageLayout!.warnings[1]!, /^3 wide strips \(3:1 or wider, across the column\) sit between headings and their text \(blocks 1, 4, 7\)[\s\S]*spot illustration/);
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
 test("source files: a Typst PDF and a WordCraft DOCX open, read in every mode, and preview through Typst at the positions read", { skip: !enabled, timeout: 180000 }, async () => {
   const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
   await service.init();

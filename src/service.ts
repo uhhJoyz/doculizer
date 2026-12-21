@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile, stat } from "node:fs/promises";
 import { dimensions, documentInputSchema, documentSchema, wrappedBlocks, type DocumentSpec } from "./model.js";
-import { makeTypst, quote } from "./typst.js";
+import { imageLayout, makeTypst, quote, type ImageLayout } from "./typst.js";
 import { DESIGN_PROPERTY, editableDocument, layoutDocument, visualDocument, type NativeDocument, type RasterImage } from "./wordcraft.js";
 import { layoutPage, metricsProbe, pageFaces, readLayout, type Face, type LayoutMode, type LayoutPage } from "./word-layout.js";
 import { execute, Gate, offlineEnv, run, ToolError } from "./process.js";
@@ -128,7 +128,8 @@ export class DocumentService {
     for (const name of await readdir(root).catch(() => [] as string[])) for (const version of await readdir(join(root, name)).catch(() => [] as string[])) specs.push(`@doculizer/${name}:${version}`);
     return specs.sort();
   }
-  async design(input: unknown, link: RevisionLink = {}): Promise<{ record: SavedDocument; documentKey: string; replaced?: string }> {
+  // Also returns how each image was laid out (imageLayout), when there are images.
+  async design(input: unknown, link: RevisionLink = {}): Promise<{ record: SavedDocument; documentKey: string; replaced?: string; imageLayout?: ImageLayout }> {
     const document = documentInputSchema.parse(input);
     if (document.palette === undefined) {
       const preferences = await this.preferences.read();
@@ -144,7 +145,7 @@ export class DocumentService {
     return this.gate.use(async () => {
       if (!(await this.availableFonts()).includes(spec.typography.font)) throw new ToolError(`Font '${spec.typography.font}' is not installed. Call get_design_options for available fonts.`);
       const { record, documentKey } = await this.store.create(spec), dir = this.store.dir(record.id);
-      let replaced: string | undefined;
+      let replaced: string | undefined, layout: ImageLayout | undefined;
       try {
         await writeFile(join(dir, "document.json"), JSON.stringify(spec, null, 2), { mode: 0o600 });
         // Designs keep their own copies, so exports never depend on the original files.
@@ -155,16 +156,17 @@ export class DocumentService {
         }));
         await writeFile(join(dir, "document.typ"), makeTypst(spec, record.images), { mode: 0o600 });
         await this.typst(["compile", "--root", dir, "document.typ", "document.pdf"], dir);
-        const { pages, blocks } = JSON.parse(await this.typst(["query", "--root", dir, "document.typ", "<doculizer-pages>", "--field", "value", "--one"], dir)) as { pages?: unknown; blocks?: unknown };
+        const { pages, blocks, images: placed } = JSON.parse(await this.typst(["query", "--root", dir, "document.typ", "<doculizer-pages>", "--field", "value", "--one"], dir)) as { pages?: unknown; blocks?: unknown; images?: unknown };
         if (typeof pages !== "number" || !Number.isInteger(pages) || pages < 1 || pages > this.cfg.maxPages) throw new ToolError(`Document exceeds the ${this.cfg.maxPages}-page limit; shorten it or split it into parts`);
         record.pages = pages;
         record.positions = Array.isArray(blocks) ? blocks.filter((b): b is BlockStart => Array.isArray(b) && (b[0] === "title" || b[0] === "subtitle" || Number.isInteger(b[0])) && Number.isInteger(b[1]) && typeof b[2] === "number").map(([id, page, y]) => [id, page, Math.round(y * 100) / 100]) : [];
+        if (images.length) layout = imageLayout(spec, placed);
         record.ancestors = await this.lineage(previous);
         await this.typst(["compile", "--root", dir, "--format", "png", "--ppi", String(this.cfg.dpi), "document.typ", "page-{p}.png"], dir);
         await this.store.save(record);
       } catch (e) { await rm(dir, { recursive: true, force: true }); throw e; }
       replaced = await this.discard(previous);
-      return { record, documentKey, replaced };
+      return { record, documentKey, replaced, imageLayout: layout };
     });
   }
   // A design written directly in Typst, usually recreating opened files, and
