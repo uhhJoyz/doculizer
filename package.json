@@ -1,6 +1,6 @@
 {
   "name": "doculizer",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "description": "Self-contained ChatGPT Desktop plugin: Typst-first document design and WordCraft DOCX export",
@@ -22,6 +22,9 @@
     "pdf-lib": "1.17.1",
     "pdfjs-dist": "6.5.438",
     "pngjs": "7.0.0",
+    "tesseract.js": "7.0.0",
+    "tesseract.js-core": "7.0.0",
+    "wasm-feature-detect": "1.10.1",
     "zod": "4.6.7"
   },
   "devDependencies": {

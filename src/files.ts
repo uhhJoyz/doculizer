@@ -1,4 +1,19 @@
+import { randomBytes } from "node:crypto";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+
+// Secrets (a password, an argument file holding passwords) for a program run:
+// each written as a file in dir that only this user can read, named at random,
+// passed to fn by name, and deleted as soon as fn is done, whatever happens.
+export async function withSecrets<T>(dir: string, secrets: string[], fn: (names: string[]) => Promise<T>): Promise<T> {
+  const names = secrets.map(() => `.secret-${randomBytes(12).toString("hex")}`);
+  try {
+    for (const [i, text] of secrets.entries()) await writeFile(join(dir, names[i]!), `${text}\n`, { mode: 0o600, flag: "wx" });
+    return await fn(names);
+  } finally {
+    for (const name of names) await rm(join(dir, name), { force: true });
+  }
+}
 
 // A portable file name from the title: no separators, reserved characters,
 // trailing dots or Windows device names, and never empty.

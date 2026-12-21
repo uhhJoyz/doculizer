@@ -1,7 +1,8 @@
 import { extname, isAbsolute, join, relative } from "node:path";
 import { constants } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile, readdir, realpath, rm, writeFile, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile, stat } from "node:fs/promises";
 import { dimensions, documentInputSchema, documentSchema, wrappedBlocks, type DocumentSpec } from "./model.js";
 import { makeTypst, quote } from "./typst.js";
 import { DESIGN_PROPERTY, editableDocument, layoutDocument, visualDocument, type NativeDocument, type RasterImage } from "./wordcraft.js";
@@ -14,7 +15,9 @@ import type { Config } from "./config.js";
 import { ColorTermsStore, PreferencesStore } from "./preferences.js";
 import { defaultPalette } from "./preference-defaults.js";
 import { fileStem, numbered, writeNew } from "./files.js";
-import { MAX_SOURCE_BYTES, SourceService, pagesTypst, renderPdfPages, sourceKind, type PageSource } from "./sources.js";
+import { MAX_SOURCE_BYTES, SourceService, allows, pagesTypst, renderPdfPages, sourceKind, type PageSource } from "./sources.js";
+import { Qpdf, WrongPassword, type Permissions } from "./qpdf.js";
+import { checkLanguage, meanConfidence, Ocr, ocrText, type OcrWord } from "./ocr.js";
 import {
   annotateFormSchema, checkFormBoxesSchema, checkLayout, checkValues, drawEntries, editablePdf, EntryFonts, fillFields, fillFormSchema, flattenFields, formFields, unfilledRequired, viewCopy, type FormField,
 } from "./forms.js";
@@ -35,13 +38,16 @@ export class DocumentService {
   readonly preferences: PreferencesStore;
   readonly colorTerms: ColorTermsStore;
   readonly sources: SourceService;
+  private readonly qpdf: Qpdf;
   private readonly gate: Gate;
+  private readonly ocr: Ocr;
   private readonly locks = new Map<string, Promise<ExportInfo>>();
   private fonts?: Set<string>;
   private systemFonts?: Set<string>;
   constructor(readonly cfg: Config) {
     this.store = new Store(cfg); this.ledger = new Ledger(cfg); this.preferences = new PreferencesStore(cfg); this.colorTerms = new ColorTermsStore(cfg); this.gate = new Gate(cfg.concurrency);
-    this.sources = new SourceService(cfg, this.store, this.gate, (args, cwd) => this.typst(args, cwd), (args, cwd) => this.wc(args, cwd));
+    this.qpdf = new Qpdf(cfg.qpdf, cfg.timeoutMs); this.ocr = new Ocr(cfg.ocr, cfg.timeoutMs);
+    this.sources = new SourceService(cfg, this.store, this.gate, (args, cwd) => this.typst(args, cwd), (args, cwd) => this.wc(args, cwd), this.qpdf, this.ocr);
   }
   async init() { await this.store.init(); await this.ledger.prune(); }
   // A design by its key: its job, or, once the job has expired, what the edit
@@ -71,6 +77,7 @@ export class DocumentService {
       try {
         const exports = await this.ledger.restore(record, dir);
         record.exports = Object.fromEntries(Object.entries(record.exports).filter(([, e]) => exports.has(e!.file)));
+        delete record.copies; // protected and optimized copies are not kept: made again on request
         const png = ["--format", "png", "--ppi", String(this.cfg.dpi)];
         if (record.kind === "typst") await this.compileTypst(record, png, "page-{p}.png");
         else if (record.kind === "pdf") await this.formView(record); // its pages render on first use
@@ -170,7 +177,7 @@ export class DocumentService {
     if (imports.length) throw new ToolError(`${imports.join(", ")}: Typst designs can import only the packages bundled with Doculizer (${(await this.bundledPackages()).join(", ") || "none installed"}), and nothing is downloaded. Write the code without that package.`);
     const files = await this.readAssets(assets);
     const sources = await Promise.all((compare_to?.sources ?? []).map(async ({ source_key, pages }, i) => {
-      const record = await this.store.authorizeSource(source_key), beyond = pages?.find((page) => page > record.pages);
+      const record = await this.sources.authorize(source_key), beyond = pages?.find((page) => page > record.pages);
       if (beyond) throw new ToolError(`compare_to.sources[${i}] lists page ${beyond}, but that file has ${record.pages} page(s).`);
       return { record, dir: this.store.dir(record.id), pages: pages ?? Array.from({ length: record.pages }, (_, k) => k + 1) };
     }));
@@ -318,9 +325,15 @@ export class DocumentService {
     return this.saveExport(record, { mode, file: `${stem}.docx`, page_count: info.pages, warnings, verification, ...mode === "editable" ? { bookmarks: true as const } : {} });
   }
   private async saveExport(record: SavedDesign, result: ExportInfo) {
-    record.exports[result.mode] = result;
-    await this.store.save(record);
+    await this.update(record, (r) => { r.exports[result.mode] = result; });
     return result;
+  }
+  // Change a design's record on disk as it is now (an export and a protected or
+  // optimized copy may be made at once), and the caller's copy alike.
+  private async update(record: SavedDesign, change: (r: SavedDesign) => void) {
+    const current = await this.store.read(record.id).catch(() => record) as SavedDesign;
+    change(current); change(record);
+    await this.store.save(current);
   }
   // The final DOCX is written by WordCraft from its native JSON, never by a
   // different DOCX library. tag names the design and export (DESIGN_PROPERTY).
@@ -413,7 +426,11 @@ export class DocumentService {
       document_key: documentKey, ...record.kind ? { kind: record.kind } : {}, title: designTitle(record), page_count: record.pages, revision: (record.ancestors?.length ?? 0) + 1,
       expires_at: new Date(record.expiresAt).toISOString(),
       exports: Object.values(record.exports),
-      saveable_files: SAVE_FILE_KINDS.filter((file) => { const mode = SAVE_FILES[file].mode; return mode ? !!record.exports[mode] : file === "pdf" || (record.kind !== "pdf" && (file !== "spec" || record.kind !== "typst")); }),
+      saveable_files: SAVE_FILE_KINDS.filter((file) => {
+        const { mode, copy } = SAVE_FILES[file];
+        return mode ? !!record.exports[mode] : copy ? !!record.copies?.[copy] : file === "pdf" || (record.kind !== "pdf" && (file !== "spec" || record.kind !== "typst"));
+      }),
+      ...record.copies ? { pdf_copies: record.copies } : {},
     };
   }
   // What get_document returns besides the view: a Typst design's source, asset names and last comparison.
@@ -488,12 +505,14 @@ export class DocumentService {
     if (record.kind === "pdf" && (files.includes("spec") || files.includes("typst"))) throw new ToolError("A filled form is the form's own PDF: it has no Typst source or spec JSON. Nothing was saved.");
     const missing = files.map((file) => SAVE_FILES[file].mode).find((mode) => mode && !record.exports[mode]);
     if (missing) throw new ToolError(`This design has no ${missing} Word export yet. Call export_docx with mode "${missing}" first; nothing was saved.`);
+    const copy = files.map((file) => SAVE_FILES[file].copy).find((c) => c && !record.copies?.[c]);
+    if (copy) throw new ToolError(`This design has no ${copy} PDF yet. Call ${copy === "protected" ? "protect_pdf" : "optimize_pdf"} first; nothing was saved.`);
     if (files.includes("docx_editable") && stale(record, "editable")) throw new ToolError(`This design's editable Word export was made by an earlier version of Doculizer. Call export_docx with mode "editable" again, then save; nothing was saved.`);
     try { await mkdir(directory, { recursive: true }); }
     catch (e) { throw new ToolError(`Cannot create folder ${directory}: ${(e as NodeJS.ErrnoException).code ?? "unknown error"}`); }
     const stem = fileStem(designTitle(record)), saved: { file: SaveFile; path: string }[] = [];
     for (const file of new Set(files)) {
-      const { suffix, extension } = SAVE_FILES[file], source = file === "typst" && record.kind === "typst" ? join("typst", "document.typ") : SAVE_FILES[file].source;
+      const { suffix, extension, copy } = SAVE_FILES[file], source = file === "typst" && record.kind === "typst" ? join("typst", "document.typ") : copy ? record.copies![copy]!.file : SAVE_FILES[file].source;
       try { saved.push({ file, path: await writeNew(directory, numbered(`${stem}${suffix}`, extension), (path) => copyFile(join(this.store.dir(record.id), source), path, constants.COPYFILE_EXCL)) }); }
       catch (e) { throw new ToolError(`Could not save ${file} to ${directory}: ${(e as NodeJS.ErrnoException).code ?? "unknown error"}. Already saved: ${saved.map((s) => s.path).join(", ") || "none"}.`); }
     }
@@ -644,6 +663,7 @@ export class DocumentService {
   // Where a revision's delivered file of a kind is: the ledger's copy (exactly
   // what was saved), else the design's job.
   private async baseline(revision: Revision, file: SaveFile): Promise<string | null> {
+    if (SAVE_FILES[file].copy) return this.baseline(revision, "pdf"); // a protected or optimized copy holds the PDF's content
     const source = file === "typst" && revision.record.kind === "typst" ? join("typst", "document.typ") : SAVE_FILES[file].source;
     if ((file === "spec" && revision.record.kind === "typst") || (revision.record.kind === "pdf" && (file === "spec" || file === "typst"))) return null;
     const mode = SAVE_FILES[file].mode;
@@ -658,8 +678,8 @@ export class DocumentService {
     await this.wc(["convert", `${name}.${kind}`, `${name}.json`], work);
     return JSON.parse(await readFile(join(work, `${name}.json`), "utf8")) as Native;
   }
-  private async diff(file: SaveFile, revision: Revision, bytes: Buffer, work: string, native?: Native): Promise<FileDiff> {
-    const record = revision.record, base = (await this.baseline(revision, file))!, images: DiffContext["images"] = [];
+  private async diff(saved: SaveFile, revision: Revision, bytes: Buffer, work: string, native?: Native): Promise<FileDiff> {
+    const file = SAVE_FILES[saved].copy ? "pdf" : saved, record = revision.record, base = (await this.baseline(revision, file))!, images: DiffContext["images"] = [];
     const pages = async (data: Uint8Array) => readPdfPages(data, this.cfg.pdfjsData, MAX_PDF_PAGES);
     let diff: FileDiff;
     if (file === "typst") diff = typstSourceChanges(await readFile(base, "utf8"), bytes.toString("utf8"));
@@ -703,7 +723,7 @@ export class DocumentService {
   // with the entry boxes outlined in red and the label boxes in blue.
   async checkFormBoxes(input: unknown): Promise<{ result: Record<string, unknown>; png?: Buffer }> {
     const { source_key, fields, preview_page } = checkFormBoxesSchema.parse(input);
-    const record = await this.store.authorizeSource(source_key);
+    const record = await this.sources.authorize(source_key);
     if (preview_page !== undefined && preview_page > record.pages) throw new ToolError(`Page ${preview_page} does not exist: this file has ${record.pages} page(s).`);
     return this.gate.use(async () => {
       const sizes = await this.sources.pageSizes(record), fonts = await EntryFonts.open(await PDFDocument.create(), await this.unicodeFont());
@@ -724,6 +744,7 @@ export class DocumentService {
   async fillForm(input: unknown) {
     const { source_key, values, flatten, title, revises, replaces } = fillFormSchema.parse(input);
     const source = await this.formSource(source_key), previous = await this.predecessor({ revises, replaces });
+    if (!allows(source.source, "form") && !allows(source.source, "annotate")) throw new ToolError(RESTRICTED("filling in its form"));
     return this.gate.use(async () => {
       const fields = await this.sources.formFields(source);
       if (!fields.some((f) => f.type !== "button" && f.type !== "signature")) throw new ToolError("This PDF has no fillable fields. Read it with read_source mode form_structure and write the entries with annotate_form (see reference/forms.md).");
@@ -734,7 +755,7 @@ export class DocumentService {
       if (flatten) flattenFields(doc);
       const made = await this.formDesign(title ?? `${fileStem(source.source.name.replace(/\.pdf$/i, ""))} (filled)`, { tool: "fill_form", source: source.source.name, values, flatten }, await doc.save({ updateFieldAppearances: false }), previous);
       const missing = unfilledRequired(fields, values);
-      return { ...made, filled: values.length, ...missing.length ? { unfilled_required: missing.slice(0, 200) } : {}, notes };
+      return { ...made, filled: values.length, ...missing.length ? { unfilled_required: missing.slice(0, 200) } : {}, notes: [...notes, ...unprotected(source.source)] };
     });
   }
   // annotate_form: the entries' text drawn onto the pages of a form without
@@ -742,6 +763,7 @@ export class DocumentService {
   async annotateForm(input: unknown) {
     const { source_key, fields, title, revises, replaces } = annotateFormSchema.parse(input);
     const source = await this.formSource(source_key), previous = await this.predecessor({ revises, replaces });
+    if (!allows(source.source, "modify")) throw new ToolError(RESTRICTED("writing on its pages"));
     return this.gate.use(async () => {
       const doc = await editablePdf(await readFile(join(this.store.dir(source.id), source.source.pdf))), fonts = await EntryFonts.open(doc, await this.unicodeFont());
       const { errors, entries } = await checkLayout(fields, await this.sources.pageSizes(source), fonts);
@@ -752,11 +774,11 @@ export class DocumentService {
       const made = await this.formDesign(title ?? `${fileStem(source.source.name.replace(/\.pdf$/i, ""))} (filled)`, { tool: "annotate_form", source: source.source.name, fields, entries: placed }, await doc.save(), previous);
       const fillable = (await this.sources.formFields(source)).filter((f) => f.type !== "button" && f.type !== "signature").length;
       return { ...made, written: entries.map((e) => ({ index: e.index, page: e.page, box_pt: e.box, lines: e.lines.length, font_size: e.size, ...e.font === "unicode" ? { font: "Noto Sans" } : {} })),
-        notes: fillable ? [`This PDF also has ${fillable} fillable field(s): fill those with fill_form instead, so they stay fillable.`] : [] };
+        notes: [...fillable ? [`This PDF also has ${fillable} fillable field(s): fill those with fill_form instead, so they stay fillable.`] : [], ...unprotected(source.source)] };
     });
   }
   private async formSource(key: string) {
-    const source = await this.store.authorizeSource(key);
+    const source = await this.sources.authorize(key);
     if (source.source.kind !== "pdf") throw new ToolError(`This is a ${source.source.kind} file. Forms are filled in their own PDF: ask the user for the form as a PDF (a Word form is filled in Word).`);
     return source;
   }
@@ -803,6 +825,131 @@ export class DocumentService {
     return null;
   }
 
+  // ---------------------------------------------------------------------------
+  // Protected, optimized and unlocked PDFs (qpdf), and OCR of designs and images.
+  //
+  // use_source_pdf: an opened PDF as it is (unlocked with its password, or the
+  // repaired copy check_pdf made) as a design of kind pdf, so it can be
+  // previewed, protected, optimized and saved. An unprotected copy of a PDF whose
+  // author restricts it is made only with its owner password.
+  async useSourcePdf(sourceKey: string, title: string | undefined, link: RevisionLink) {
+    const source = await this.sources.authorize(sourceKey), info = source.source;
+    if (info.kind !== "pdf") throw new ToolError(`This is a ${info.kind} file; only a PDF can be used as it is. Recreate it with design_typst instead.`);
+    if (info.encrypted && !info.encryption) throw new ToolError("This PDF is encrypted and could not be unlocked here, so it can't be used as a design. Ask the user for an unprotected copy.");
+    const lock = info.encryption, restricted = lock && Object.entries(lock.permissions).some(([k, v]) => k === "print" ? v !== "full" : !v);
+    if (lock && lock.unlocked_with !== "owner password" && restricted) throw new ToolError(RESTRICTED("an unprotected copy"));
+    const previous = await this.predecessor(link), stem = fileStem(info.name.replace(/\.pdf$/i, ""));
+    return this.gate.use(async () => {
+      const pdf = new Uint8Array(await readFile(join(this.store.dir(source.id), info.pdf)));
+      const made = await this.formDesign(title ?? `${stem}${info.repaired ? " (repaired)" : info.encryption ? " (unlocked)" : ""}`, { tool: "use_source_pdf", source: info.name, ...info.encryption ? { unlocked: true as const } : {}, ...info.repaired ? { repaired: true as const } : {} }, pdf, previous);
+      return { ...made, notes: info.encryption ? ["This copy is not encrypted: its password is removed. Deliver it only when the user asked for that; protect_pdf protects it again."] : [] };
+    });
+  }
+  // protect_pdf: an AES-256 encrypted copy of the design's PDF (its optimized
+  // copy when optimize_pdf made one), verified by qpdf with the passwords. They
+  // reach qpdf only through private files deleted right after the call, and are
+  // kept nowhere. Without an owner password a random one that nobody knows is
+  // used, so the permissions still hold.
+  async protectPdf(documentKey: string, user: string, ownerPassword: string | undefined, permissions: Permissions) {
+    if (ownerPassword === user) throw new ToolError("The owner password must differ from the user password: anyone who can open the file could otherwise lift its restrictions. Ask the user for a different owner password, or leave it out.");
+    const record = await this.authorize(documentKey), dir = this.store.dir(record.id);
+    return this.gate.use(async () => {
+      const from = record.copies?.optimized?.file ?? "document.pdf", temp = `protect-${randomUUID()}.pdf`, out = SAVE_FILES.pdf_protected.source;
+      try {
+        await this.qpdf.encrypt(dir, from, temp, user, ownerPassword ?? randomBytes(24).toString("base64url"), permissions);
+        const opened = await this.qpdf.encryption(dir, temp, user);
+        const same = opened && (Object.keys(permissions) as (keyof Permissions)[]).every((k) => opened.permissions[k] === permissions[k]);
+        if (!opened || opened.revision !== 6 || opened.method !== "AESv3" || opened.supplied !== "user" || !same) throw new ToolError("qpdf's encrypted copy did not verify as AES-256 with the requested permissions; nothing was made.");
+        if (ownerPassword !== undefined && (await this.qpdf.encryption(dir, temp, ownerPassword))?.supplied !== "owner") throw new ToolError("The owner password did not verify on the encrypted copy; nothing was made.");
+        const open = await this.qpdf.encryption(dir, temp).then(() => true, (e: unknown) => { if (e instanceof WrongPassword) return false; throw e; });
+        if (open) throw new ToolError("The encrypted copy opened without a password; nothing was made.");
+        await rename(join(dir, temp), join(dir, out));
+      } finally { await rm(join(dir, temp), { force: true }); }
+      const copy = { file: out, bytes: (await stat(join(dir, out))).size, made_at: new Date().toISOString(), from: from === "document.pdf" ? "pdf" as const : "optimized" as const, permissions, owner_password: ownerPassword !== undefined };
+      await this.update(record, (r) => { r.copies = { ...r.copies, protected: copy }; });
+      return { record, copy };
+    });
+  }
+  // optimize_pdf: qpdf's rewrite of the design's PDF, linearized for fast web
+  // view and/or compressed (object streams, streams compressed, Flate data
+  // recompressed), checked with qpdf --check.
+  async optimizePdf(documentKey: string, linearize: boolean, compress: boolean) {
+    if (!linearize && !compress) throw new ToolError("Choose linearize, compress or both.");
+    const record = await this.authorize(documentKey), dir = this.store.dir(record.id);
+    return this.gate.use(async () => {
+      const temp = `optimize-${randomUUID()}.pdf`, out = SAVE_FILES.pdf_optimized.source;
+      const options = [...linearize ? ["--linearize"] : [], ...compress ? ["--object-streams=generate", "--compress-streams=y", "--recompress-flate"] : []];
+      let warnings: string[] = [];
+      try {
+        await this.qpdf.rewrite(dir, "document.pdf", temp, options);
+        const check = await this.qpdf.check(dir, temp);
+        warnings = check.output.split(/\r?\n/).filter((l) => /^WARNING:/.test(l)).slice(0, 5).map((l) => l.slice(0, 300));
+        if (check.code === 2 || (linearize && !/File is linearized/.test(check.output))) throw new ToolError(`qpdf --check did not pass the optimized copy; nothing was made.${warnings.length ? ` ${warnings.join(" ")}` : ""}`);
+        await rename(join(dir, temp), join(dir, out));
+      } finally { await rm(join(dir, temp), { force: true }); }
+      const before = (await stat(join(dir, "document.pdf"))).size, after = (await stat(join(dir, out))).size;
+      const copy = { file: out, bytes: after, original_bytes: before, linearized: linearize, compressed: compress, made_at: new Date().toISOString() };
+      await this.update(record, (r) => { r.copies = { ...r.copies, optimized: copy }; });
+      return { record, optimized: { bytes_before: before, bytes_after: after, change_pct: Math.round((after - before) / before * 1000) / 10, linearized: linearize, compressed: compress, check: `qpdf --check: no errors${warnings.length ? `; warnings: ${warnings.join(" ")}` : ""}` } };
+    });
+  }
+  // check_lettering: OCR of a design's page (or a region of it, rendered sharper)
+  // or of an image in the image folder, so the lettering of artwork and pages is
+  // checked word by word. Boxes are in the pixels of the page preview (as
+  // get_page_preview's region) or of the image.
+  async checkLettering(input: { document_key?: string; page?: number; region?: Region; image_path?: string; language?: string }) {
+    checkLanguage(input.language);
+    if (!input.document_key === !input.image_path) throw new ToolError("Pass either document_key and page (a design's page) or image_path (an image in the image folder).");
+    const session = this.ocr.session();
+    try {
+      if (input.document_key) {
+        const record = await this.authorize(input.document_key), pages = this.designPages(record), page = input.page ?? 1;
+        if (!Number.isInteger(page) || page < 1 || page > record.pages) throw new ToolError(`Page ${page} does not exist: this design has ${record.pages} page(s).`);
+        const size = pngSize(await pages.full(page)), crop = input.region ?? { x: 0, y: 0, width: size.width, height: size.height };
+        if (crop.x + crop.width > size.width || crop.y + crop.height > size.height) throw new ToolError(`The region must lie within the page image, which is ${size.width}x${size.height} pixels.`);
+        // A whole page at 300 DPI; a region sharper, up to the zoom limit.
+        const ppi = input.region ? Math.round(Math.min(MAX_ZOOM_PPI, Math.max(300, this.cfg.dpi * 2400 / Math.max(crop.width, crop.height)))) : 300, k = ppi / this.cfg.dpi;
+        return await this.gate.use(async () => {
+          const file = `ocr-${randomUUID()}.png`;
+          try {
+            await pages.compile(page, ppi, file);
+            const rendered = await readFile(join(pages.dir, file)), bounds = pngSize(rendered);
+            const area = { x: Math.min(Math.round(crop.x * k), bounds.width - 1), y: Math.min(Math.round(crop.y * k), bounds.height - 1), width: 0, height: 0 };
+            area.width = Math.min(Math.round(crop.width * k), bounds.width - area.x); area.height = Math.min(Math.round(crop.height * k), bounds.height - area.y);
+            const words = await session.read(input.region ? cropPng(rendered, area) : rendered, ppi, input.region ? "sparse" : "page", `page ${page}`);
+            return { source: "design page", page, page_width: size.width, page_height: size.height, crop, ...lettering(words, area.width, area.height, 1 / k, crop) };
+          } finally { await rm(join(pages.dir, file), { force: true }); }
+        });
+      }
+      const path = input.image_path!;
+      if (!isAbsolute(path)) throw new ToolError("image_path must be an absolute path in the image folder.");
+      const folder = await realpath(this.cfg.imageDir).catch(() => this.cfg.imageDir), real = await realpath(path).catch(() => { throw new ToolError(`Cannot read image ${path}.`); });
+      const inside = relative(folder, real);
+      if (!inside || inside.startsWith("..") || isAbsolute(inside)) throw new ToolError(`check_lettering reads images in the image folder (${this.cfg.imageDir}) only; export or copy the image there first.`);
+      const bytes = await readFile(real), type = imageType(bytes);
+      if (!type) throw new ToolError(`Not a PNG, JPEG or SVG image: ${path}`);
+      if (bytes.length > MAX_IMAGE_BYTES) throw new ToolError(`Image is larger than 20 MB: ${path}`);
+      return await this.gate.use(async () => {
+        // SVG (VectorCraft's export) is drawn by Typst first, large enough for OCR.
+        if (type === "svg") {
+          const dir = await mkdtemp(join(tmpdir(), "doculizer-ocr-"));
+          try {
+            await writeFile(join(dir, "art.svg"), bytes, { mode: 0o600 });
+            await writeFile(join(dir, "art.typ"), `#set page(width: auto, height: auto, margin: 0pt)\n#image("art.svg")\n`, { mode: 0o600 });
+            await this.typst(["compile", "--root", dir, "--format", "png", "--ppi", "72", "art.typ", "size.png"], dir);
+            const natural = pngSize(await readFile(join(dir, "size.png"))), ppi = Math.round(Math.min(600, Math.max(72, 72 * 2400 / Math.max(natural.width, natural.height))));
+            await this.typst(["compile", "--root", dir, "--format", "png", "--ppi", String(ppi), "art.typ", "art.png"], dir);
+            const png = await readFile(join(dir, "art.png")), size = pngSize(png);
+            return { source: "image", image_path: path, rendered_ppi: ppi, ...lettering(await session.read(png, ppi, "sparse", "the image"), size.width, size.height, 1, null) };
+          } finally { await rm(dir, { recursive: true, force: true }); }
+        }
+        const size = type === "png" ? pngSize(bytes) : jpegSize(bytes);
+        const words = await session.read(bytes, 72, "sparse", "the image");
+        return { source: "image", image_path: path, ...lettering(words, size.width, size.height, 1, null), ...Math.max(size.width, size.height) < 800 ? { small_image: "A small image: lettering under about 20 pixels tall may be misread. Export it larger to check it." } : {} };
+      });
+    } finally { await session.close(); }
+  }
+
   // Whether a later design names this one as an earlier revision.
   private async superseded(id: string) {
     if ((await this.store.designs()).some((d) => d.ancestors?.includes(id))) return true;
@@ -834,6 +981,38 @@ const MAX_PREVIEW_PAGES = 50;
 // Problems listed in one form error, then a count of the rest.
 const MAX_LISTED_ERRORS = 100;
 const listed = (errors: string[]) => `- ${errors.slice(0, MAX_LISTED_ERRORS).join("\n- ")}${errors.length > MAX_LISTED_ERRORS ? `\n- …and ${errors.length - MAX_LISTED_ERRORS} more` : ""}`;
+// Refusals for PDFs whose author restricts an action and that weren't opened with the owner password.
+const RESTRICTED = (what: string) => `This PDF's author doesn't allow ${what} without its owner password. Ask the user for the owner password and open the file again with it (open_source with password), or for an unrestricted copy. Never guess or try passwords.`;
+// Notes for a PDF made from a protected original.
+const unprotected = (source: { encryption?: unknown }) => source.encryption ? ["The original PDF is protected; this copy is not encrypted. Protect it with protect_pdf if it should be."] : [];
+// OCR words as check_lettering returns them: boxes scaled to the preview's (or
+// image's) pixels and moved by the crop; words touching the edge of what was read flagged.
+function lettering(words: OcrWord[], width: number, height: number, k: number, crop: Region | null) {
+  const px = (v: number) => Math.round(v * k * 10) / 10, out: Record<string, unknown>[] = [];
+  let used = 0;
+  for (const w of words) {
+    const edge = w.x <= 2 || w.y <= 2 || w.x + w.width >= width - 2 || w.y + w.height >= height - 2;
+    const item = { text: w.text, x: px(w.x) + (crop?.x ?? 0), y: px(w.y) + (crop?.y ?? 0), width: px(w.width), height: px(w.height), confidence: w.confidence, line: w.line, ...w.low_confidence ? { low_confidence: true } : {}, ...edge ? { at_edge: true } : {} };
+    if ((used += JSON.stringify(item).length + w.text.length) > 30000) break;
+    out.push(item);
+  }
+  return {
+    ...crop ? {} : { image_width: width, image_height: height }, language: "eng", text: ocrText(words.slice(0, out.length)), words: out, mean_confidence: meanConfidence(words), low_confidence: words.filter((w) => w.low_confidence).length,
+    ...out.length < words.length ? { truncated: `${out.length} of ${words.length} words shown: check a smaller region.` } : {},
+    coordinates: crop ? "Boxes are in pixels of the full page preview (as get_page_preview's region): zoom into one to look at it." : "Boxes are in pixels of the image as read.",
+    note: "Compare every word with the lettering you meant: a misspelt word, or one missing, means the lettering is wrong or cut off. low_confidence words need a zoomed look; at_edge words touch the edge of what was read and may be cut off. OCR misses decorative, curved or tiny lettering: view those zoomed in.",
+  };
+}
+// A JPEG's pixel size, from its frame header.
+function jpegSize(bytes: Buffer) {
+  for (let i = 2; i + 9 < bytes.length;) {
+    if (bytes[i] !== 0xff) { i++; continue; }
+    const marker = bytes[i + 1]!, length = bytes.readUInt16BE(i + 2);
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return { width: bytes.readUInt16BE(i + 7), height: bytes.readUInt16BE(i + 5) };
+    i += 2 + length;
+  }
+  return { width: 0, height: 0 };
+}
 // An editable copy's pages are checked with the recreation check's default tolerance, in pixels at 144 DPI.
 const COPY_TOLERANCE = 3;
 // Identify an image by its content; the file name's extension is not trusted.
@@ -871,12 +1050,14 @@ async function readImages(spec: DocumentSpec) {
   }
   return images;
 }
-export const SAVE_FILE_KINDS = ["pdf", "docx_visual", "docx_editable", "typst", "spec"] as const;
+export const SAVE_FILE_KINDS = ["pdf", "docx_visual", "docx_editable", "typst", "spec", "pdf_protected", "pdf_optimized"] as const;
 export type SaveFile = (typeof SAVE_FILE_KINDS)[number];
-const SAVE_FILES: Record<SaveFile, { source: string; suffix: string; extension: string; mode?: "visual" | "editable" }> = {
+const SAVE_FILES: Record<SaveFile, { source: string; suffix: string; extension: string; mode?: "visual" | "editable"; copy?: "protected" | "optimized" }> = {
   pdf: { source: "document.pdf", suffix: "", extension: ".pdf" },
   docx_visual: { source: "document-visual.docx", suffix: " (visual)", extension: ".docx", mode: "visual" },
   docx_editable: { source: "document-editable.docx", suffix: " (editable)", extension: ".docx", mode: "editable" },
   typst: { source: "document.typ", suffix: "", extension: ".typ" },
   spec: { source: "document.json", suffix: " (spec)", extension: ".json" },
+  pdf_protected: { source: "document-protected.pdf", suffix: " (protected)", extension: ".pdf", copy: "protected" },
+  pdf_optimized: { source: "document-optimized.pdf", suffix: " (optimized)", extension: ".pdf", copy: "optimized" },
 };

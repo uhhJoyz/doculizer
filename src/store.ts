@@ -6,6 +6,7 @@ import type { DocumentSpec } from "./model.js";
 import type { SourceInfo } from "./sources.js";
 import type { Comparison } from "./recreate.js";
 import type { Bounds, FillValue, FormLayout } from "./forms.js";
+import type { Permissions } from "./qpdf.js";
 import { ToolError } from "./process.js";
 
 export interface ExportInfo {
@@ -26,6 +27,14 @@ interface Job { id: string; keyHash: string; createdAt: number; expiresAt: numbe
 interface Design extends Job {
   exports: Partial<Record<"visual" | "editable", ExportInfo>>;
   ancestors?: string[]; // the earlier revisions' ids, newest first (design_* revises / replaces)
+  copies?: Partial<Record<"protected" | "optimized", PdfCopy>>; // made by protect_pdf and optimize_pdf; never kept by the ledger
+}
+// A copy of a design's PDF qpdf wrote: encrypted (protect_pdf) or optimized
+// (optimize_pdf). Never a password.
+export interface PdfCopy {
+  file: string; bytes: number; made_at: string;
+  from?: "pdf" | "optimized"; permissions?: Permissions; owner_password?: boolean; // protected
+  original_bytes?: number; linearized?: boolean; compressed?: boolean; // optimized
 }
 // Where a block starts in the PDF: the page and the y (points from the top) of
 // the marker Typst lays out just before it. Words between one start and the next
@@ -45,7 +54,8 @@ export interface SavedTypst extends Design {
   comparison?: Comparison; // the check against source pages, without its images
 }
 // A design that is a PDF itself: the user's form, filled (fill_form) or written
-// on (annotate_form). Its job holds document.pdf, the deliverable, and view.pdf
+// on (annotate_form), or an opened PDF as it is, unlocked or repaired
+// (use_source_pdf). Its job holds document.pdf, the deliverable, and view.pdf
 // when the PDF has annotations (its fields) whose appearances previews must draw.
 export interface SavedPdf extends Design {
   kind: "pdf"; title: string;
@@ -53,8 +63,10 @@ export interface SavedPdf extends Design {
   view: string | null;
   form: FormMade;
 }
-// How a form design was made, enough to make it again with changes.
-export type FormMade = { tool: "fill_form"; source: string; values: FillValue[]; flatten: boolean } | { tool: "annotate_form"; source: string; fields: FormLayout; entries: { index: number; page: number; box: Bounds }[] };
+// How a PDF design was made, enough to make it again with changes: a form
+// filled or written on, or an opened PDF taken as it is (unlocked or repaired).
+export type FormMade = { tool: "fill_form"; source: string; values: FillValue[]; flatten: boolean } | { tool: "annotate_form"; source: string; fields: FormLayout; entries: { index: number; page: number; box: Bounds }[] }
+  | { tool: "use_source_pdf"; source: string; unlocked?: true; repaired?: true };
 export type SavedDesign = SavedDocument | SavedTypst | SavedPdf;
 export interface SavedSource extends Job { kind: "source"; source: SourceInfo }
 type Saved = SavedDesign | SavedSource;
@@ -130,7 +142,9 @@ export class Store {
     if (!match) throw unknown;
     let record: Saved;
     try { record = await this.read(match[1]!); } catch { throw unknown; }
-    if (!equal(record.keyHash, hash(match[2]!)) || record.expiresAt <= Date.now() || !(record.pages >= 1)) throw unknown;
+    // A damaged PDF opened raw is complete with no pages (sources.ts).
+    const complete = record.pages >= 1 || (record.kind === "source" && record.source.raw !== undefined);
+    if (!equal(record.keyHash, hash(match[2]!)) || record.expiresAt <= Date.now() || !complete) throw unknown;
     // Both keys look alike; say which parameter takes this one.
     if ((record.kind === "source" ? "source" : "design") !== kind) throw new ToolError(kind === "design" ? "That is a source_key from open_source, not a document_key." : "That is a document_key from a design, not a source_key.");
     return record;

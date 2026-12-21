@@ -695,3 +695,170 @@ test("forms without fields: structure read, boxes in image pixels checked with a
     assert.match(saved.saved[0]!.path, /flat \(filled\)\.pdf$/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+// Protected, damaged and scanned files, with the bundled qpdf (QPDF_BIN) and OCR data (DOCULIZER_TESSDATA).
+const memoTypst = `#set page(width: 420pt, height: 300pt, margin: 36pt)\n#set text(size: 14pt)\n= Quarterly memo\n\nInvoice number 48213 is due on 12 March 2026.\n\nThe library opens at nine every weekday.\n`;
+async function memoPdf(cfg: Awaited<ReturnType<typeof testConfig>>, dir: string, name = "memo.pdf", typst = memoTypst) {
+  await writeFile(join(dir, `${name}.typ`), typst);
+  await run(cfg.typst, ["compile", "--root", dir, `${name}.typ`, name], dir);
+  return join(dir, name);
+}
+test("passwords: protected PDFs and Word files unlocked only with the user's password, restrictions honoured, nothing kept", { skip: !enabled, timeout: 300000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), work = join(cfg.dataDir, "work");
+  await service.init(); await mkdir(work);
+  const secrets = ["open-sesame 1", "owner key 2", "wrong guess 3"], [user, owner, wrong] = secrets as [string, string, string];
+  try {
+    const memo = await memoPdf(cfg, work), qpdf = (args: string[]) => run(cfg.qpdf, args, work);
+    // Test files are protected here with qpdf's own command line (test data only).
+    await qpdf([memo, "--encrypt", `--user-password=${user}`, `--owner-password=${owner}`, "--bits=256", "--", join(work, "user.pdf")]);
+    await qpdf([memo, "--encrypt", `--owner-password=${owner}`, "--bits=256", "--modify-other=n", "--extract=n", "--form=n", "--annotate=n", "--", join(work, "restricted.pdf")]);
+    const opened = await service.sources.open([
+      { path: join(work, "user.pdf") }, { path: join(work, "user.pdf"), password: wrong }, { path: join(work, "user.pdf"), password: user },
+      { path: join(work, "user.pdf"), password: owner }, { path: join(work, "restricted.pdf") }, { path: memo, password: user },
+    ]);
+    const [none, bad, withUser, withOwner, restricted, plain] = opened.sources as Record<string, any>[];
+    assert.deepEqual([none!.status, none!.encrypted], ["error", true]); assert.match(none!.error, /Ask the user for the password[\s\S]*Never guess/);
+    assert.deepEqual([bad!.status, bad!.encrypted], ["error", true]); assert.match(bad!.error, /not correct/);
+    assert.equal(withUser!.status, "ok"); assert.deepEqual([withUser!.protection.unlocked_with, withUser!.protection.method, withUser!.encrypted], ["user password", "AESv3", true]);
+    assert.equal(withOwner!.protection.unlocked_with, "owner password");
+    assert.deepEqual([restricted!.status, restricted!.protection.unlocked_with, restricted!.protection.permissions.modify, restricted!.protection.permissions.form], ["ok", "no password", false, false]);
+    assert.match(restricted!.protection.restrictions, /modify[\s\S]*form[\s\S]*owner password/);
+    assert.match(plain!.notes.join(" "), /not protected: the password was not needed/);
+    assert.ok(!secrets.some((s) => JSON.stringify(opened).includes(s)), "no result repeats a password");
+    assert.match(((await service.sources.read(withUser!.source_key, "text")) as Record<string, any>).pages[0].text, /Invoice number 48213/);
+    // An unprotected copy needs the owner password when the author restricts the file; filling likewise.
+    await assert.rejects(service.useSourcePdf(restricted!.source_key, undefined, {}), /doesn't allow an unprotected copy without its owner password/);
+    const unlocked = await service.useSourcePdf(withUser!.source_key, undefined, {});
+    assert.equal(unlocked.record.title, "user (unlocked)"); assert.match(unlocked.notes.join(" "), /not encrypted/);
+    assert.equal(await run(cfg.qpdf, ["--show-encryption", join(service.store.dir(unlocked.record.id), "document.pdf")], work).then((o) => o.trim()), "File is not encrypted");
+    const form = join(work, "form.pdf");
+    await writeFile(join(work, "open-form.pdf"), await fillableForm());
+    await qpdf([join(work, "open-form.pdf"), "--encrypt", `--owner-password=${owner}`, "--bits=256", "--form=n", "--annotate=n", "--", form]);
+    const [locked, lifted] = (await service.sources.open([{ path: form }, { path: form, password: owner }])).sources as Record<string, any>[];
+    assert.equal(locked!.fillable_fields, 7, "a restricted form still reads");
+    await assert.rejects(service.fillForm({ source_key: locked!.source_key, values: [{ field_id: "applicant.name", page: 1, value: "Ada" }] }), /doesn't allow filling in its form/);
+    const filled = await service.fillForm({ source_key: lifted!.source_key, values: [{ field_id: "applicant.name", page: 1, value: "Ada" }] });
+    assert.match(filled.notes.join(" "), /original PDF is protected; this copy is not encrypted/);
+    // A Word file encrypted by WordCraft: its password goes to WordCraft as a private file.
+    await writeFile(join(work, "note.md"), "# Private note\n\nThe vault code is in the drawer.\n");
+    await run(cfg.wordcraft, ["run", "--file", "note.md", "--cmd", `file.encrypt=${JSON.stringify({ password: user })}`, "--save", "note.docx"], work);
+    const words = (await service.sources.open([{ path: join(work, "note.docx") }, { path: join(work, "note.docx"), password: wrong }, { path: join(work, "note.docx"), password: user }])).sources as Record<string, any>[];
+    assert.deepEqual(words.map((w) => [w.status, w.kind, w.encrypted]), [["error", "docx", true], ["error", "docx", true], ["ok", "docx", true]]);
+    assert.match(words[1]!.error, /not correct/);
+    assert.match(((await service.sources.read(words[2]!.source_key, "text")) as Record<string, any>).pages[0].text, /vault code/);
+    // Nothing of any password is left in Doculizer's storage.
+    for (const entry of await readdir(cfg.dataDir, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      assert.ok(!entry.name.startsWith(".secret-"), `a password file was left: ${entry.name}`);
+      if (/\.(json|typ|txt|md)$/.test(entry.name) && !entry.parentPath.startsWith(work)) { const text = await readFile(join(entry.parentPath, entry.name), "utf8"); assert.ok(!secrets.some((s) => text.includes(s)), `${entry.name} holds a password`); }
+    }
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("protect_pdf and optimize_pdf: AES-256 copies verified with the password, optimized copies checked; saved and tracked", { skip: !enabled, timeout: 240000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), work = join(cfg.dataDir, "work");
+  await service.init(); await mkdir(work);
+  const user = "blue Heron 42", owner = "owner-only-7";
+  try {
+    const { documentKey, record } = await service.design({ ...sample(), title: "Board pack", blocks: Array.from({ length: 30 }, (_, i) => ({ type: "paragraph", text: `Paragraph ${i + 1}: the quarterly figures and the minutes of the meeting.` })) });
+    const optimized = await service.optimizePdf(documentKey, true, true);
+    assert.equal(optimized.optimized.linearized, true); assert.ok(optimized.optimized.bytes_before > 0 && optimized.optimized.bytes_after > 0);
+    const dir = service.store.dir(record.id), check = await run(cfg.qpdf, ["--check", "document-optimized.pdf"], dir);
+    assert.match(check, /File is linearized/); assert.match(check, /No syntax or stream encoding errors/);
+    const { copy } = await service.protectPdf(documentKey, user, owner, { print: "low", modify: false, extract: false, annotate: true, form: true, assemble: false });
+    assert.deepEqual([copy.from, copy.owner_password, copy.permissions?.print], ["optimized", true, "low"]);
+    assert.deepEqual(service.view(await service.authorize(documentKey), documentKey).saveable_files, ["pdf", "typst", "spec", "pdf_protected", "pdf_optimized"]);
+    const saved = (await service.saveFiles(documentKey, ["pdf_protected", "pdf_optimized"])).saved;
+    assert.deepEqual(saved.map((s) => s.path), [join(cfg.outputDir, "Board pack (protected).pdf"), join(cfg.outputDir, "Board pack (optimized).pdf")]);
+    // Verified independently: qpdf with the password from a file.
+    await writeFile(join(work, "pw"), `${user}\n`, { mode: 0o600 });
+    const shown = await run(cfg.qpdf, ["--password-file=pw", "--show-encryption", saved[0]!.path], work);
+    for (const line of ["R = 6", "file encryption method: AESv3", "Supplied password is user password", "print low resolution: allowed", "print high resolution: not allowed", "modify other: not allowed", "extract for any purpose: not allowed", "modify annotations: allowed", "modify document assembly: not allowed"]) assert.ok(shown.includes(line), `${line} in:\n${shown}`);
+    const [closed, open] = (await service.sources.open([{ path: saved[0]!.path }, { path: saved[0]!.path, password: user }])).sources as Record<string, any>[];
+    assert.deepEqual([closed!.encrypted, open!.status, open!.protection.permissions], [true, "ok", { print: "low", modify: false, extract: false, annotate: true, form: true, assemble: false }]);
+    // Without an owner password the restrictions can't be lifted: a random one nobody knows.
+    const again = await service.protectPdf(documentKey, user, undefined, { print: "none", modify: true, extract: true, annotate: true, form: true, assemble: true });
+    assert.equal(again.copy.owner_password, false);
+    await assert.rejects(service.protectPdf(documentKey, user, user, { print: "full", modify: true, extract: true, annotate: true, form: true, assemble: true }), /must differ/);
+    // Saved copies are tracked: unchanged until the user edits them.
+    const edits = await service.checkUserEdits(documentKey);
+    assert.deepEqual(edits.files.map((f) => [(f as Record<string, unknown>).file, (f as Record<string, unknown>).status]), [["pdf_protected", "unchanged"], ["pdf_optimized", "unchanged"]]);
+    for (const text of [await readFile(join(dir, "record.json"), "utf8"), ...await Promise.all((await readdir(service.ledger.dir(record.id), { recursive: true })).filter((f) => f.endsWith(".json")).map((f) => readFile(join(service.ledger.dir(record.id), f), "utf8")))]) assert.ok(!text.includes(user) && !text.includes(owner), "no password is recorded");
+    assert.ok(!(await readdir(dir)).some((f) => f.startsWith(".secret-") || f.startsWith("protect-")));
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("damaged PDFs: a truncated file repaired by qpdf; a broken one beyond repair recovered from its bytes", { skip: !enabled, timeout: 240000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), work = join(cfg.dataDir, "work");
+  await service.init(); await mkdir(work);
+  try {
+    const memo = (await readFile(await memoPdf(cfg, work))).toString("latin1");
+    // Truncated: the download stopped before startxref.
+    await writeFile(join(work, "truncated.pdf"), Buffer.from(memo.slice(0, memo.lastIndexOf("startxref")), "latin1"));
+    // A bad cross-reference table: every offset wrong.
+    await writeFile(join(work, "bad-xref.pdf"), Buffer.from(memo.replace(/^(\d{10}) (\d{5}) n/gm, (_, o: string, g: string) => `${String(Number(o) + 7).padStart(10, "0")} ${g} n`), "latin1"));
+    // Beyond repair: garbage over the catalog and everything after it.
+    const catalog = memo.lastIndexOf("obj", memo.indexOf("/Type/Catalog"));
+    await writeFile(join(work, "garbage.pdf"), Buffer.from(memo.slice(0, memo.lastIndexOf("\n", catalog)) + "\n" + "\u0000ÿgarbage%%".repeat(80), "latin1"));
+    const [truncated, badXref, garbage] = (await service.sources.open(["truncated.pdf", "bad-xref.pdf", "garbage.pdf"].map((f) => ({ path: join(work, f) })))).sources as Record<string, any>[];
+    assert.equal(garbage!.status, "damaged");
+    const checked = await service.sources.check(truncated!.source_key, true) as Record<string, any>;
+    assert.equal(checked.status, "warnings"); assert.match(checked.messages.join("\n"), /can't find startxref/); assert.ok(!checked.messages.join("").includes("source.pdf"), "messages name no internal file");
+    assert.equal(checked.repaired.status, "ok"); assert.equal(checked.repaired.repaired, "qpdf's repaired rewrite of the damaged file: read and recreate this one.");
+    assert.match(((await service.sources.read(checked.repaired.source_key, "text")) as Record<string, any>).pages[0].text, /Invoice number 48213/);
+    const delivered = await service.useSourcePdf(checked.repaired.source_key, undefined, {});
+    assert.equal(delivered.record.title, "truncated (repaired)"); assert.equal(delivered.record.form.tool, "use_source_pdf");
+    assert.match((await run(cfg.qpdf, ["--check", "document.pdf"], service.store.dir(delivered.record.id))), /No syntax or stream encoding errors/);
+    const xref = await service.sources.check(badXref!.source_key, true) as Record<string, any>;
+    assert.notEqual(xref.status, "ok"); assert.equal(xref.repaired.status, "ok");
+    // Beyond qpdf: the content comes back from the raw bytes.
+    const broken = await service.sources.check(garbage!.source_key, true) as Record<string, any>;
+    assert.equal(broken.repaired.status, "error"); assert.match(broken.repaired.next, /read_source_bytes/); assert.match(broken.pdfjs, /pdf.js could not read it/);
+    const pages = await service.sources.bytes(garbage!.source_key, { mode: "objects", type: "Page" }) as Record<string, any>;
+    const page = await service.sources.bytes(garbage!.source_key, { mode: "object", object: pages.objects[0].n }) as Record<string, any>;
+    const text = page.text_runs.map((r: { text: string }) => r.text).join(" ");
+    assert.match(text, /Quarterly memo/); assert.match(text, /Invoice number 48213 is due on 12 March 2026/);
+    assert.ok(page.text_runs.every((r: { x: number; y: number }) => r.x >= 36 && r.x < 420 && r.y > 0 && r.y < 300), "runs are placed on the page");
+    assert.ok(Object.values(page.page.fonts).every((f) => (f as { to_unicode: number | null }).to_unicode !== null), "Typst's fonts carry ToUnicode maps");
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("OCR: a scanned page's words with boxes and confidence; check_lettering reads design pages, regions and images", { skip: !enabled, timeout: 240000 }, async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), work = join(cfg.dataDir, "work");
+  await service.init(); await mkdir(work); await mkdir(cfg.imageDir, { recursive: true });
+  try {
+    // A scan: the memo rendered to an image, then a PDF page holding only that image.
+    await writeFile(join(work, "memo.typ"), memoTypst);
+    await run(cfg.typst, ["compile", "--root", work, "--format", "png", "--ppi", "200", "memo.typ", "scan.png"], work);
+    await writeFile(join(work, "scan.typ"), `#set page(width: 420pt, height: 300pt, margin: 0pt)\n#image("scan.png", width: 100%)\n`);
+    await run(cfg.typst, ["compile", "--root", work, "scan.typ", "scan.pdf"], work);
+    const scan = (await service.sources.open([{ path: join(work, "scan.pdf") }])).sources[0] as Record<string, any>;
+    assert.equal(scan.pages[0].has_text_layer, false); assert.match(scan.no_text_layer, /mode ocr/);
+    const started = Date.now(), ocr = await service.sources.read(scan.source_key, "ocr") as Record<string, any>, took = Date.now() - started;
+    const page = ocr.pages[0];
+    assert.match(ocr.ocr_note, /low_confidence/); assert.match(page.text, /Quarterly memo/); assert.match(page.text, /Invoice number 48213 is due on 12 March 2026/);
+    assert.equal(page.ocr.dpi, 300); assert.ok(page.ocr.mean_confidence > 80, `mean confidence ${page.ocr.mean_confidence}`);
+    const invoice = page.words.find((w: { text: string }) => w.text === "Invoice");
+    // Typst sets the paragraph at the 36 pt margin, below the heading.
+    assert.ok(Math.abs(invoice.x - 36) < 3 && invoice.y > 45 && invoice.y < 100 && invoice.height > 6 && invoice.height < 16, JSON.stringify(invoice));
+    const again = Date.now();
+    assert.deepEqual((await service.sources.read(scan.source_key, "ocr") as Record<string, any>).pages[0].words, page.words);
+    assert.ok(Date.now() - again < took, "OCR results are kept in the job");
+    // check_lettering: a design page, a region of it, and image files (PNG and SVG) in the image folder.
+    const design = await service.design({ ...sample(), title: "Lettering check", blocks: [{ type: "heading", level: 1, text: "Harvest festival" }, { type: "paragraph", text: "Tickets cost twelve dollars." }] });
+    const whole = await service.checkLettering({ document_key: design.documentKey, page: 1 }) as Record<string, any>;
+    assert.match(whole.text, /Harvest festival/); assert.match(whole.text, /Tickets cost twelve dollars/);
+    const heading = whole.words.find((w: { text: string }) => w.text === "Harvest");
+    const region = { x: Math.max(0, Math.floor(heading.x - 10)), y: Math.max(0, Math.floor(heading.y - 10)), width: 400, height: 80 };
+    const zoomed = await service.checkLettering({ document_key: design.documentKey, page: 1, region }) as Record<string, any>;
+    const again2 = zoomed.words.find((w: { text: string }) => w.text === "Harvest");
+    assert.ok(again2 && Math.abs(again2.x - heading.x) < 4 && Math.abs(again2.y - heading.y) < 4, `region boxes are in page preview pixels: ${JSON.stringify([heading, again2])}`);
+    await writeFile(join(cfg.imageDir, "scan.png"), await readFile(join(work, "scan.png")));
+    const image = await service.checkLettering({ image_path: join(cfg.imageDir, "scan.png") }) as Record<string, any>;
+    assert.match(image.text, /The library opens at nine every weekday/); assert.equal(image.image_width, 1167);
+    await writeFile(join(cfg.imageDir, "badge.svg"), `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100"><rect width="300" height="100" fill="#EAF4F5"/><path d="M20 20h40v60h-40z" fill="#087E8B"/><text x="80" y="62" font-family="DejaVu Sans Mono" font-size="28" fill="#163B50">OPEN DAILY</text></svg>`);
+    const svg = await service.checkLettering({ image_path: join(cfg.imageDir, "badge.svg") }) as Record<string, any>;
+    assert.match(svg.text, /OPEN DAILY/); assert.ok(svg.rendered_ppi > 72);
+    await assert.rejects(service.checkLettering({ image_path: join(work, "scan.png") }), /image folder/);
+  } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
+});

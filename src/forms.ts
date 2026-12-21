@@ -516,8 +516,8 @@ export async function viewCopy(bytes: Uint8Array): Promise<Uint8Array | null> {
 export async function editablePdf(bytes: Uint8Array): Promise<PDFDocument> {
   try { return await PDFDocument.load(bytes, { updateMetadata: false }); }
   catch (e) {
-    // Hook for protected files: once they can be unlocked, fill the unlocked copy.
-    if ((e as Error).name === "EncryptedPDFError" || /encrypt/i.test((e as Error).message)) throw new ToolError("This PDF is encrypted: it restricts changes, so it can't be filled in this version. Ask the user for an unrestricted copy.");
+    // open_source unlocks protected PDFs with qpdf; this one is still encrypted (qpdf couldn't run).
+    if ((e as Error).name === "EncryptedPDFError" || /encrypt/i.test((e as Error).message)) throw new ToolError("This PDF is still encrypted: it could not be unlocked when it was opened, so it can't be filled. Reinstall the plugin (its bundled qpdf unlocks PDFs), or ask the user for an unrestricted copy.");
     throw new ToolError(`pdf-lib cannot read this PDF to fill it (${String((e as Error).message).slice(0, 200)}).`);
   }
 }

@@ -8,5 +8,8 @@ export const sample = () => documentSchema.parse({ title: "Project brief", block
 export async function testConfig(extra: Partial<Config> = {}): Promise<Config> {
   // Saved deliverables land inside the temporary data directory, created on first save.
   const dataDir = await mkdtemp(join(tmpdir(), "doculizer-test-"));
-  return { ...config({ TYPST_BIN: process.env.TYPST_BIN, WORDCRAFT_BIN: process.env.WORDCRAFT_BIN, DOCULIZER_TYPST_PACKAGES: process.env.DOCULIZER_TYPST_PACKAGES }), dataDir, imageDir: join(dataDir, "images"), outputDir: join(dataDir, "Saved"), ...extra };
+  // qpdf and OCR data come only from the package build (integration tests set
+  // them); unit tests never fall back to a qpdf installed on the machine.
+  const env = { TYPST_BIN: process.env.TYPST_BIN, WORDCRAFT_BIN: process.env.WORDCRAFT_BIN, DOCULIZER_TYPST_PACKAGES: process.env.DOCULIZER_TYPST_PACKAGES, QPDF_BIN: process.env.QPDF_BIN ?? "/nonexistent/qpdf", DOCULIZER_TESSDATA: process.env.DOCULIZER_TESSDATA };
+  return { ...config(env), dataDir, imageDir: join(dataDir, "images"), outputDir: join(dataDir, "Saved"), ...extra };
 }

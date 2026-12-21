@@ -40,11 +40,11 @@ Draw it, then view it with `render_preview`. Look at the whole image, then again
 
 ### 3. Check the composition
 
-Look for each of these, and read every piece of lettering word by word from a zoomed view (there is no OCR tool in this version):
+Look for each of these. Read every piece of lettering word by word, twice: with `check_lettering` (OCR) on the exported image (`image_path` in `image_folder`, SVG or PNG) or, once placed, on the design's page (`document_key`, `page`, and `region` for just the image), and from a zoomed view. OCR returns each word it reads with its box and `confidence`: a misspelt or missing word, `low_confidence` on plain lettering, or `at_edge` (touching the edge of what was read) means the lettering is wrong, unclear or cut off. OCR reads English only and misses decorative, curved, rotated or tiny lettering: check those by eye.
 - Speech and thought bubbles sit next to their speaker, with the tail pointing at the speaker's mouth (or head, for thought), in reading order.
 - Arrows, leader and callout lines reach exactly what they label.
 - Labels sit next to their subject and are not cut off.
-- Text in the art is spelled correctly and fully visible: `add_text` returns `overflow: true` when lines don't fit their frame.
+- Text in the art is spelled correctly and fully visible: `add_text` returns `overflow: true` when lines don't fit their frame, and `check_lettering` reads back exactly the words you wrote.
 - Bodies and objects have the right parts, count and arrangement (fingers, limbs, wheels, legs of a chair), and items are held or attached plausibly.
 - Layers are in the right order: socks under trousers and shoes, a shirt under its jacket, a label on the front of its bottle and not cut off by the bottle's edge; whatever is in front hides what is behind it.
 - Nothing is cut off by the artboard edge unless that's the intent.

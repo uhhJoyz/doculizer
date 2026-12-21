@@ -18,7 +18,7 @@ Read this whenever the user wants a PDF form filled in: an application, a tax or
 
 - `fillable_fields` above 0: follow **Fillable fields**.
 - `has_form_fields` false or `fillable_fields` 0: follow **Non-fillable forms**.
-- `encrypted: true` on a file that opened: it restricts changes, and filling it is refused in this version. Ask for an unrestricted copy.
+- `encrypted: true` on a file that opened: it is protected. Fields can be filled when its `protection.permissions` allow filling forms (or it was opened with its owner password); otherwise `fill_form` refuses: ask the user for the owner password (only if the form is theirs to change) or an unrestricted copy. A form that needs a password to open is opened again with the password the user gives ([security-and-repair.md](security-and-repair.md)). The filled copy is not encrypted: say so, and protect it with `protect_pdf` if the user wants.
 - A Word or other non-PDF form: forms are filled in their own PDF. Ask for the PDF, or tell the user to fill the Word form in Word.
 
 ## Fillable fields

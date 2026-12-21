@@ -21,4 +21,6 @@ jobs:
           TYPST_BIN: build/doculizer-linux-x64/tools/typst
           WORDCRAFT_BIN: build/doculizer-linux-x64/tools/wordcraft-cli
           DOCULIZER_TYPST_PACKAGES: build/doculizer-linux-x64/typst-packages
+          QPDF_BIN: build/doculizer-linux-x64/tools/qpdf/bin/qpdf
+          DOCULIZER_TESSDATA: build/doculizer-linux-x64/tesseract
       - run: build/doculizer-linux-x64/runtime/node build/smoke.mjs "$PWD/build/doculizer-linux-x64"

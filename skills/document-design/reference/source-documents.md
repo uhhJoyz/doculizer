@@ -15,7 +15,8 @@ Call `open_source` with `files: [{ "path": "<absolute path>" }]`, up to 20 files
 - Each opened file gets a `source_key`; keep it in context. Files stay available for about a week, like designs. The file itself is copied; later changes to the original need `open_source` again.
 - The result lists `page_count`, the first 20 pages (size in points, `rotation`, `has_text_layer`, `char_count`, `image_count`), `metadata` (title, author, subject, keywords, creator, producer, created, modified, PDF version), `encrypted`, `has_form_fields` and, for a form, `fillable_fields`. To fill in a form, follow [forms.md](forms.md).
 - **Batches:** one failed file never stops the others. Report every file with `status: "error"` and its `error` to the user, and carry on with the files that opened.
-- A PDF that needs a password to open fails with `encrypted: true`. Opening it isn't supported in this version: ask the user for an unprotected copy, and never guess passwords. `encrypted: true` on a file that opened means it only restricts editing or printing; read it normally.
+- **Passwords.** A file that needs a password to open (a PDF, or a Word file) fails with `encrypted: true`. Ask the user for the password and open it again with `files: [{ "path": "…", "password": "…" }]`; never guess or try passwords, and never repeat one in a reply. `encrypted: true` on a file that opened means it is protected but readable: `protection` says how it was unlocked and what its author restricts. See [security-and-repair.md](security-and-repair.md).
+- **Damaged PDFs.** `status: "damaged"` means pdf.js can't read the PDF; it still gets a `source_key` for `check_pdf` (with `repair: true`, a repaired copy to read) and `read_source_bytes` (recovering content from the bytes). See [security-and-repair.md](security-and-repair.md).
 - Limits: 200 MB and 2,000 pages per file.
 
 ## Read in page ranges
@@ -34,6 +35,7 @@ Call `read_source` with the `source_key`, a `mode` and `pages: { "from": n, "to"
 | `fields` | A PDF form's fillable fields: `field_id`, `type`, `rect` (PDF coordinates, y up) and `box`, the values each takes, current `value`, `label`, `required`, `read_only` | Filling a form with `fill_form` ([forms.md](forms.md)) |
 | `form_structure` | A form's labels (`x0`, `top`, `x1`, `bottom`), horizontal lines, checkboxes with centers and row boundaries | Placing entries on a form without fields ([forms.md](forms.md)) |
 | `structure` | WordCraft's document structure (non-PDF files only) | Headings, list levels, styles and tables of a Word or other text file |
+| `ocr` | Text recognized from the rendered page (English, at most 5 pages per call): page `text`, each word's box, `confidence` and `low_confidence` | Scans and pages without a text layer |
 
 Positions are PDF points on the page as displayed (its rotation applied): origin at the top left, y down; `x`, `y` is a box's top-left corner. In a page preview at scale 1 they are points × `page_width` / `width_pt` pixels.
 
@@ -41,7 +43,11 @@ Positions are PDF points on the page as displayed (its rotation applied): origin
 
 `get_page_preview` takes the `source_key` instead of a `document_key` and renders that page (pages are rendered when first asked for). Form fields, notes, stamps and other annotations are drawn as a PDF viewer shows them, and `words`, `vectors` and `form_structure` include their text and shapes too. Look at a page whenever the text leaves something unclear: charts, figures, signatures, stamps, handwriting, the reading order of a complex layout, or a table the detector may have missed. Zoom with `region` and `scale` as for designs.
 
-**Pages without a text layer.** A page with `has_text_layer: false` (and a `note` saying so) is an image: a scan, a photo of a page, or text drawn as outlines. There is no text to extract; read it from `get_page_preview`, zoomed in, and tell the user the text came from reading the page image, so names and numbers should be checked. <!-- OCR hook: when OCR is available, describe here how to get these pages' text. -->
+**Pages without a text layer.** A page with `has_text_layer: false` (listed in `no_text_layer`, with a `note` when read) is an image: a scan, a photo of a page, or text drawn as outlines. Read its text with mode `ocr`: Doculizer renders the page at 300 DPI and recognizes English text with the bundled Tesseract engine (tesseract.js), returning the page's `text` line by line and each word's box (in points, like `words`), `confidence` (0–100) and `low_confidence` (below 70), plus `ocr.mean_confidence`. OCR results are kept, so reading the page again is quick.
+
+- Check every `low_confidence` word, and every name, number, amount and date that matters, against `get_page_preview` zoomed in on its box. Fix misreadings from what you see, and tell the user the text was recognized from an image of the page.
+- Only English is bundled; `language` with another language is refused. Read other languages, handwriting and stamps from zoomed previews instead, and say so.
+- OCR also works on pages that have a text layer (text drawn as outlines next to real text, say) when the extracted text is clearly incomplete.
 
 ## Tables
 

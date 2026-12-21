@@ -1,7 +1,7 @@
 // Build a self-contained desktop plugin for one OS/CPU: the bundled MCP server,
-// a Node runtime, Typst and its vetted packages, the WordCraft CLI, pdf.js's
-// data files and the default fonts. Every download is verified by SHA-256 before use and cached
-// under .cache/downloads.
+// a Node runtime, Typst and its vetted packages, the WordCraft CLI, qpdf, pdf.js's
+// data files, tesseract.js's OCR core and English data, and the default fonts.
+// Every download is verified by SHA-256 before use and cached under .cache/downloads.
 //
 //   npm run package -- [win32-x64|win32-arm64|linux-x64|linux-arm64|darwin-arm64|darwin-x64]
 import { createHash } from "node:crypto";
@@ -12,7 +12,20 @@ import { build } from "esbuild";
 import { unzipSync } from "fflate";
 import { run } from "../src/process.js";
 
-const NODE = "26.15.1", TYPST = "0.15.1", WORDCRAFT = "0.13.2", VECTORCRAFT = "0.26.0";
+const NODE = "26.15.1", TYPST = "0.15.1", WORDCRAFT = "0.13.2", VECTORCRAFT = "0.26.0", QPDF = "12.4.3";
+// qpdf's license and notice files from its release commit, pinned by hash (its binary zips carry none).
+const QPDF_BASE = "https://raw.githubusercontent.com/qpdf/qpdf/ef1d5e746fff340928cbc8ee4dffe82074abbbc7";
+const QPDF_NOTICES: Record<string, string> = {
+  "LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+  "NOTICE.md": "b207f65a9e5491195ded63b2941199b19a4d30148871f2742c88eae7bfc513a6",
+};
+// English OCR data: tesseract.js's default (Tessdata Best, integerized, LSTM only)
+// from its tessdata repository, pinned by commit and hash.
+const TESSDATA_BASE = "https://raw.githubusercontent.com/naptha/tessdata/806cd9adc8c6e8abc11c782db1818c990576bebc";
+const TESSDATA: Record<string, [path: string, sha256: string]> = {
+  "eng.traineddata.gz": ["4.0.0_best_int/eng.traineddata.gz", "45b4cb346724ac1774f1c36f42f182b887bcdb28ebe63e6fff90ac41f3fcff91"],
+  "tessdata-LICENSE": ["LICENSE", "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"],
+};
 // Static Noto Sans from the official Noto site repository, pinned by commit and hash.
 const FONT_BASE = "https://raw.githubusercontent.com/notofonts/notofonts.github.io/1b7533d520de10deaac4179bd5c4735410868e2f/fonts";
 const FONTS: Record<string, [path: string, sha256: string]> = {
@@ -48,8 +61,8 @@ const cache = resolve(".cache/downloads"), out = resolve("build", `doculizer-${t
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
 // Reuse a cached download only while it still matches its expected digest.
-async function download(url: string, expected: string): Promise<string> {
-  const file = join(cache, basename(new URL(url).pathname));
+async function download(url: string, expected: string, name = basename(new URL(url).pathname)): Promise<string> {
+  const file = join(cache, name);
   try { if (sha256(await readFile(file)) === expected) return file; } catch { /* not cached */ }
   const response = await fetch(url);
   if (!response.ok) throw new Error(`Download failed (HTTP ${response.status}): ${url}`);
@@ -122,6 +135,27 @@ const wordcraftName = os === "win32" ? `wordcraft-${WORDCRAFT}-windows-${arch}-p
 const wordcraft = await install(await githubAsset("storytold/wordcraft", `v${WORDCRAFT}`, wordcraftName), `wordcraft-cli${exe}`, "wordcraft", () => true);
 const vectorcraftName = os === "win32" ? `vectorcraft-${VECTORCRAFT}-windows-${arch}-portable.zip` : os === "darwin" ? `vectorcraft-cli-${VECTORCRAFT}-macos-universal.zip` : `vectorcraft-${VECTORCRAFT}-linux-${cpu}.tar.gz`;
 const vectorcraft = await install(await githubAsset("storytold/vectorcraft", `v${VECTORCRAFT}`, vectorcraftName), `vectorcraft-cli${exe}`, "vectorcraft", () => true);
+// qpdf: the executable with the shared libraries beside it as its release lays
+// them out (bin/ and lib/, found through its runpath; on Windows the DLLs sit in
+// bin/), in tools/qpdf/. Zip entries that are symbolic links (libqpdf.so.30 ->
+// libqpdf.so.30.4.3) are installed as the file they point to, under the link's name.
+const qpdfName = os === "win32" ? `qpdf-${QPDF}-${arch === "x64" ? "msvc64" : "msvc-arm64"}.zip` : `qpdf-${QPDF}-bin-${os === "darwin" ? `macos-${arch === "x64" ? "x86_64" : "arm64"}` : `linux-${cpu}`}.zip`;
+const qpdfFiles = unzipSync(await readFile(await githubAsset("qpdf/qpdf", `v${QPDF}`, qpdfName)), { filter: (f) => /(^|\/)(bin\/(qpdf|qpdf\.exe|[^/]+\.dll)|lib\/[^/]+\.(so(\.\d+)*|dylib))$/i.test(f.name) });
+const qpdfTree = new Map(Object.entries(qpdfFiles).map(([name, bytes]) => [/(bin|lib)\/[^/]+$/.exec(name)![0], bytes]));
+for (const [path, bytes] of [...qpdfTree]) {
+  const target = `${dirname(path)}/${Buffer.from(bytes).toString("latin1")}`;
+  if (bytes.length < 256 && path !== target && qpdfTree.has(target)) { qpdfTree.set(path, qpdfTree.get(target)!); qpdfTree.delete(target); }
+}
+if (!qpdfTree.has(`bin/qpdf${exe}`)) throw new Error(`No qpdf${exe} in ${qpdfName}`);
+for (const [path, bytes] of qpdfTree) {
+  const destination = join(out, "tools", "qpdf", path);
+  await mkdir(dirname(destination), { recursive: true });
+  await writeFile(destination, bytes); await chmod(destination, 0o755);
+}
+const qpdf = join(out, "tools", "qpdf", "bin", `qpdf${exe}`);
+await mkdir(join(out, "notices", "qpdf"), { recursive: true });
+for (const [name, digest] of Object.entries(QPDF_NOTICES)) await copyFile(await download(`${QPDF_BASE}/${name}`, digest, `qpdf-${QPDF}-${name}`), join(out, "notices", "qpdf", name));
+await writeFile(join(out, "notices", "qpdf", "README.txt"), `tools/qpdf/ holds qpdf ${QPDF} (Apache-2.0; see LICENSE.txt and NOTICE.md) from the official release asset ${qpdfName} (github.com/qpdf/qpdf), verified by its GitHub SHA-256 digest and unmodified.\n${os === "linux" ? "Its lib/ folder also holds the shared libraries the qpdf project ships in that zip (built on Ubuntu LTS): GnuTLS (LGPL-2.1-or-later), Nettle and Hogweed (LGPL-3.0-or-later or GPL-2.0-or-later), p11-kit (BSD-3-Clause), libtasn1 (LGPL-2.1-or-later), libidn2 and libunistring (LGPL-3.0-or-later or GPL-2.0-or-later), libffi (MIT) and libjpeg-turbo (IJG and BSD-3-Clause). They are separate, unmodified shared libraries that can be replaced; their sources are Ubuntu's packages of the same names.\n" : os === "win32" ? "Its bin/ folder also holds the Microsoft Visual C++ runtime DLLs the qpdf project ships with its MSVC build (Microsoft Distributable Code, deployed app-locally for qpdf.exe).\n" : "The macOS build links jpeg and OpenSSL statically, as the qpdf project builds it.\n"}`);
 if (os === "win32") {
   const [name, digest] = PYTHON_EMBED[arch]!;
   const dir = await extract(await download(`https://www.python.org/ftp/python/${PYTHON}/${name}`, digest), (file) => file === "vcruntime140.dll" || file === "LICENSE.txt");
@@ -154,8 +188,10 @@ for (const [name, [path, digest]] of Object.entries(FONTS)) await copyFile(await
 
 // Self-contained server files; record the licenses of every bundled package.
 const bundle = await build({
-  entryPoints: { index: "src/index.ts", vectorcraft: "src/vectorcraft.ts" }, outdir: join(out, "server"), outExtension: { ".js": ".mjs" }, bundle: true, platform: "node", format: "esm", target: "node22",
-  banner: { js: "import { createRequire as createRequireForBundle } from 'node:module'; const require = createRequireForBundle(import.meta.url);" },
+  entryPoints: { index: "src/index.ts", vectorcraft: "src/vectorcraft.ts", "ocr-worker": "src/ocr-worker.ts" }, outdir: join(out, "server"), outExtension: { ".js": ".mjs" }, bundle: true, platform: "node", format: "esm", target: "node22",
+  // CommonJS dependencies (tesseract.js among them) expect require and __dirname.
+  banner: { js: "import { createRequire as createRequireForBundle } from 'node:module'; import { fileURLToPath as fileURLToPathForBundle } from 'node:url'; const require = createRequireForBundle(import.meta.url); const __bundleFilename = fileURLToPathForBundle(import.meta.url); const __bundleDirname = fileURLToPathForBundle(new URL('.', import.meta.url));" },
+  define: { __dirname: "__bundleDirname", __filename: "__bundleFilename" },
   legalComments: "none", metafile: true, logLevel: "warning",
 });
 const packages = new Set(Object.keys(bundle.metafile.inputs).map((input) => /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(input)?.[1]).filter((p): p is string => !!p));
@@ -182,6 +218,20 @@ for (const dir of ["standard_fonts", "cmaps", "iccs", "wasm"]) {
   for (const name of (await readdir(join(pdfjsData, dir))).filter((f) => /^LICEN[CS]E/i.test(f))) await copyFile(join(pdfjsData, dir, name), join(out, "notices", "pdfjs", dir, name));
 }
 
+// OCR: tesseract.js's wasm cores (the LSTM-only builds, with and without SIMD;
+// the worker picks one for the CPU) from its npm package, verified by
+// package-lock.json, and the pinned English data, in tesseract/.
+const tesseractCore = resolve("node_modules", "tesseract.js-core");
+await mkdir(join(out, "tesseract"), { recursive: true });
+for (const variant of ["lstm", "simd-lstm", "relaxedsimd-lstm"]) for (const extension of [".js", ".wasm"]) await copyFile(join(tesseractCore, `tesseract-core-${variant}${extension}`), join(out, "tesseract", `tesseract-core-${variant}${extension}`));
+// The cores are CommonJS: say so, or a package.json above the plugin folder with "type": "module" makes Node load them as empty ES modules.
+await writeFile(join(out, "tesseract", "package.json"), `${JSON.stringify({ type: "commonjs" })}\n`);
+await copyFile(await download(`${TESSDATA_BASE}/${TESSDATA["eng.traineddata.gz"]![0]}`, TESSDATA["eng.traineddata.gz"]![1]), join(out, "tesseract", "eng.traineddata.gz"));
+await mkdir(join(out, "notices", "tesseract"), { recursive: true });
+await copyFile(join(tesseractCore, "LICENSE"), join(out, "notices", "tesseract", "tesseract.js-core-LICENSE"));
+await copyFile(await download(`${TESSDATA_BASE}/${TESSDATA["tessdata-LICENSE"]![0]}`, TESSDATA["tessdata-LICENSE"]![1], "tessdata-LICENSE"), join(out, "notices", "tesseract", "tessdata-LICENSE"));
+await writeFile(join(out, "notices", "tesseract", "README.txt"), `tesseract/ holds tesseract.js-core's LSTM wasm builds of the Tesseract OCR engine (Apache-2.0, tesseract.js-core-LICENSE; it includes Leptonica and other libraries under their own permissive licenses) and eng.traineddata.gz, the English model tesseract.js uses by default (Tessdata Best, integerized, from github.com/naptha/tessdata at a pinned commit, Apache-2.0, tessdata-LICENSE), verified by SHA-256.\nThe tesseract.js worker that runs them is bundled into server/ocr-worker.mjs; its license is in server-dependencies.md.\n`);
+
 // ChatGPT Desktop's runtime (Codex 0.179) starts a plugin's MCP servers only from
 // the Codex manifest layout its own bundled plugins use: .codex-plugin/plugin.json
 // pointing at .mcp.json, launched through a shell with paths relative to the plugin
@@ -205,6 +255,6 @@ await writeFile(join(out, ".mcp.json"), JSON.stringify({
 await cp("skills", join(out, "skills"), { recursive: true });
 
 // Fail the build rather than ship a renderer that cannot run on this host.
-if (target === `${process.platform}-${process.arch}`) for (const tool of [typst, wordcraft, vectorcraft]) console.log((await run(tool, ["--version"], out)).trim());
+if (target === `${process.platform}-${process.arch}`) for (const tool of [typst, wordcraft, vectorcraft, qpdf]) console.log((await run(tool, ["--version"], out)).trim().split("\n")[0]);
 await build({ entryPoints: ["scripts/smoke.ts"], outfile: resolve("build", "smoke.mjs"), bundle: true, platform: "node", format: "esm", target: "node22", banner: { js: "import { createRequire as createRequireForBundle } from 'node:module'; const require = createRequireForBundle(import.meta.url);" }, logLevel: "warning" });
 console.log(`Plugin: ${out}\nSmoke test: ${resolve("build", "smoke.mjs")} (run with the bundled runtime: <plugin>/runtime/node${exe} build/smoke.mjs <plugin>)`);

@@ -8,8 +8,11 @@ import { fileURLToPath } from "node:url";
 export const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export interface Config {
-  dataDir: string; imageDir: string; outputDir: string; typst: string; wordcraft: string; vectorcraft: string; fontPaths: string[];
+  dataDir: string; imageDir: string; outputDir: string; typst: string; wordcraft: string; vectorcraft: string; qpdf: string; fontPaths: string[];
   typstPackages: string | null; pdfjsData: string;
+  // OCR (tesseract.js): its worker thread script, the folder holding its wasm
+  // core, and the folder holding eng.traineddata.gz (null: OCR unavailable).
+  ocr: { worker: string; core: string; data: string | null };
   ttlMs: number; maxDocuments: number; maxPages: number; dpi: number;
   concurrency: number; timeoutMs: number;
 }
@@ -27,18 +30,29 @@ export function config(env: NodeJS.ProcessEnv = process.env, root = packageRoot,
   };
   const home = homedir(), exe = platform === "win32" ? ".exe" : "";
   // An explicit override wins, then the binary bundled in this package, then PATH.
-  const binary = (override: string | undefined, name: string) => {
+  const binary = (override: string | undefined, name: string, folder = "") => {
     if (override) return /[/\\]/.test(override) ? resolve(override) : override;
-    const bundled = join(root, "tools", name + exe);
+    const bundled = join(root, "tools", folder, name + exe);
     return existsSync(bundled) ? bundled : name;
   };
   const fonts = join(root, "fonts"), packages = join(root, "typst-packages"), dataDir = resolve(env.DATA_DIR || defaultDataDir(env, platform, home));
+  // The package holds the OCR worker bundled beside the server and tesseract/
+  // (wasm core and English data); from source, the npm packages and the worker's
+  // TypeScript, with the data from DOCULIZER_TESSDATA.
+  const tesseract = join(root, "tesseract"), packaged = existsSync(join(root, "server", "ocr-worker.mjs"));
+  const tessdata = env.DOCULIZER_TESSDATA ? resolve(env.DOCULIZER_TESSDATA) : existsSync(join(tesseract, "eng.traineddata.gz")) ? tesseract : null;
   return {
     // VectorCraft may read and write only the image folder; documents may place images from anywhere.
     dataDir, imageDir: join(dataDir, "images"),
     outputDir: resolve(env.DOCULIZER_OUTPUT_DIR || join(home, "Documents", "Doculizer")),
     typst: binary(env.TYPST_BIN, "typst"), wordcraft: binary(env.WORDCRAFT_BIN, "wordcraft-cli"),
     vectorcraft: binary(env.VECTORCRAFT_BIN, "vectorcraft-cli"),
+    // qpdf's release keeps its libraries in ../lib beside bin/, so it has a folder of its own.
+    qpdf: binary(env.QPDF_BIN, "qpdf", join("qpdf", "bin")),
+    ocr: {
+      worker: packaged ? join(root, "server", "ocr-worker.mjs") : join(root, "src", "ocr-worker.ts"),
+      core: existsSync(tesseract) ? tesseract : join(root, "node_modules", "tesseract.js-core"), data: tessdata,
+    },
     fontPaths: existsSync(fonts) ? [fonts] : [],
     // Vetted Typst packages bundled with the plugin; Typst never downloads any.
     typstPackages: env.DOCULIZER_TYPST_PACKAGES ? resolve(env.DOCULIZER_TYPST_PACKAGES) : existsSync(packages) ? packages : null,

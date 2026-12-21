@@ -1,12 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { config } from "../src/config.js";
 import { Store } from "../src/store.js";
 import { DocumentService, fileStem, imageType } from "../src/service.js";
 import { Gate, run } from "../src/process.js";
+import { withSecrets } from "../src/files.js";
+import { passwordSchema } from "../src/qpdf.js";
 import { sample, testConfig } from "./helpers.js";
 
 test("local config uses stable per-user folders, bundled tools and fonts when present, and bounded limits", async (t) => {
@@ -35,6 +37,17 @@ test("local config uses stable per-user folders, bundled tools and fonts when pr
   assert.equal(config({}, root, "linux").typst, "typst", "a Windows binary is not used on another platform");
   assert.equal(config({ TYPST_BIN: "./elsewhere/typst" }, root, "win32").typst, resolve("elsewhere/typst"));
   assert.equal(config({ TYPST_BIN: "typst-nightly" }, root, "win32").typst, "typst-nightly");
+  // qpdf keeps its libraries beside bin/, in a folder of its own; OCR data only from the package or DOCULIZER_TESSDATA.
+  assert.equal(plain.qpdf, "qpdf"); assert.equal(plain.ocr.data, null);
+  assert.deepEqual(plain.ocr, { worker: join(root, "src", "ocr-worker.ts"), core: join(root, "node_modules", "tesseract.js-core"), data: null }, "from source: the worker's TypeScript and the npm core");
+  await mkdir(join(root, "tools", "qpdf", "bin"), { recursive: true }); await writeFile(join(root, "tools", "qpdf", "bin", "qpdf.exe"), "");
+  await mkdir(join(root, "server")); await writeFile(join(root, "server", "ocr-worker.mjs"), "");
+  await mkdir(join(root, "tesseract")); await writeFile(join(root, "tesseract", "eng.traineddata.gz"), "");
+  const packaged = config({}, root, "win32");
+  assert.equal(packaged.qpdf, join(root, "tools", "qpdf", "bin", "qpdf.exe"));
+  assert.deepEqual(packaged.ocr, { worker: join(root, "server", "ocr-worker.mjs"), core: join(root, "tesseract"), data: join(root, "tesseract") });
+  assert.equal(config({ QPDF_BIN: "./my/qpdf" }, root, "win32").qpdf, resolve("my/qpdf"));
+  assert.equal(config({ DOCULIZER_TESSDATA: "./tessdata" }, root, "linux").ocr.data, resolve("tessdata"));
   assert.throws(() => config({ RENDER_DPI: "1000" }, root), /RENDER_DPI/);
   assert.throws(() => config({ DOCUMENT_TTL_HOURS: "0" }, root), /DOCUMENT_TTL_HOURS/);
 });
@@ -127,4 +140,30 @@ test("renderer concurrency and subprocess time/output bounds are enforced", asyn
   await assert.rejects(run(process.execPath, ["-e", "setInterval(()=>{},1000)"], process.cwd(), 30), /time limit/);
   await assert.rejects(run(process.execPath, ["-e", "process.stdout.write('x'.repeat(3000000))"], process.cwd()), /safety limit/);
   await assert.rejects(run("/no/such/doculizer-cli", [], process.cwd()), /Cannot execute/);
+});
+test("passwords reach programs only through private files deleted right after, never the environment", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "doculizer-secret-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  // A WORDCRAFT_PASSWORD in the user's environment is never passed on.
+  const printed = await run(process.execPath, ["-e", "process.stdout.write(JSON.stringify(Object.keys(process.env).filter((k) => /password/i.test(k))))"], dir, 10000, { ...process.env, WORDCRAFT_PASSWORD: "leaked", wordcraft_password: "leaked" });
+  assert.deepEqual(JSON.parse(printed), []);
+  let seen: { names: string[]; modes: number[]; text: string } | null = null;
+  await withSecrets(dir, ["pass word", "second"], async (names) => {
+    seen = { names, modes: await Promise.all(names.map(async (n) => (await stat(join(dir, n))).mode & 0o777)), text: await readFile(join(dir, names[0]!), "utf8") };
+  });
+  assert.ok(seen);
+  const { names, modes, text } = seen as { names: string[]; modes: number[]; text: string };
+  assert.ok(names.every((n) => /^\.secret-[a-f0-9]{24}$/.test(n)), "random names, nothing of the password in them");
+  if (process.platform !== "win32") assert.deepEqual(modes, [0o600, 0o600]);
+  assert.equal(text, "pass word\n");
+  assert.deepEqual(await readdir(dir), [], "deleted once the run is done");
+  await assert.rejects(withSecrets(dir, ["x"], async () => { throw new Error("failed run"); }), /failed run/);
+  assert.deepEqual(await readdir(dir), [], "deleted when the run fails too");
+  // Password rules: one line, at most 127 bytes; zod's errors never quote the value.
+  for (const [password, message] of [["", /can't be empty/], ["a\nb", /line breaks/], ["é".repeat(64), /127 bytes/]] as const) {
+    const parsed = passwordSchema.safeParse(password);
+    assert.ok(!parsed.success); assert.match(parsed.error.issues[0]!.message, message);
+    if (password) assert.ok(!JSON.stringify(parsed.error.issues).includes(password), "the error doesn't repeat the password");
+  }
+  assert.ok(passwordSchema.safeParse(" spaces kept ").success);
 });

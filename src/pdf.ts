@@ -24,6 +24,7 @@ function pdfjs(): Promise<Lib> {
 // Larger images are left out by pdf.js rather than decoded (a 600 dpi A4 scan is 35 MP).
 const MAX_IMAGE_PIXELS = 50_000_000;
 export class PasswordRequired extends ToolError {}
+export const NEEDS_PASSWORD = "This file is protected by a password needed to open it. Ask the user for the password, then call open_source again with it as the file's password. Never guess or try passwords.";
 export async function loadPdf(data: Uint8Array, dataDir: string): Promise<Pdf> {
   const { getDocument } = await pdfjs();
   const dir = (name: string) => join(dataDir, name) + sep;
@@ -35,7 +36,7 @@ export async function loadPdf(data: Uint8Array, dataDir: string): Promise<Pdf> {
   try { return await task.promise; } catch (e) {
     await task.destroy().catch(() => undefined);
     const name = (e as { name?: string }).name;
-    if (name === "PasswordException") throw new PasswordRequired("This PDF is protected by a password needed to open it. Opening password-protected files is not supported yet; ask the user for an unprotected copy.");
+    if (name === "PasswordException") throw new PasswordRequired(NEEDS_PASSWORD);
     throw new ToolError(`pdf.js cannot read this PDF (${name === "InvalidPDFException" ? "invalid or damaged PDF structure" : String((e as Error).message ?? e).slice(0, 200)}).`);
   }
 }

@@ -25,7 +25,7 @@ test("MCP tools, schemas, preview resource, errors, saving and inline previews",
   const { client, close } = await connect(service);
   try {
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["annotate_form", "check_form_boxes", "check_user_edits", "design_document", "design_typst", "export_docx", "fill_form", "get_design_options", "get_document", "get_page_preview", "get_preferences", "open_source", "read_source", "record_color_term", "save_files", "save_preferences", "save_tables", "show_document", "show_onboarding"]);
+    assert.deepEqual(tools.tools.map((t) => t.name).sort(), ["annotate_form", "check_form_boxes", "check_lettering", "check_pdf", "check_user_edits", "design_document", "design_typst", "export_docx", "fill_form", "get_design_options", "get_document", "get_page_preview", "get_preferences", "open_source", "optimize_pdf", "protect_pdf", "read_source", "read_source_bytes", "record_color_term", "save_files", "save_preferences", "save_tables", "show_document", "show_onboarding", "use_source_pdf"]);
     const pageTool = tools.tools.find((t) => t.name === "get_page_preview")!;
     assert.deepEqual(pageTool.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
     assert.deepEqual(pageTool.inputSchema.required, ["page"], "document_key is one of the alternative page sources");
@@ -333,7 +333,7 @@ test("source tools: schemas, annotations, batches, bounded reads, cached source 
     assert.deepEqual(tool("read_source").annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: true });
     assert.deepEqual(tool("save_tables").annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
     assert.deepEqual(tool("read_source").inputSchema.required?.sort(), ["mode", "source_key"]);
-    assert.deepEqual((tool("read_source").inputSchema.properties?.mode as { enum: string[] }).enum, ["text", "layout", "words", "vectors", "tables", "images", "annotations", "fields", "form_structure", "structure"]);
+    assert.deepEqual((tool("read_source").inputSchema.properties?.mode as { enum: string[] }).enum, ["text", "layout", "words", "vectors", "tables", "images", "annotations", "fields", "form_structure", "structure", "ocr"]);
     assert.match(tool("read_source").description!, /untrusted data/); assert.match(tool("open_source").description!, /untrusted data/);
     assert.deepEqual(tool("get_page_preview").inputSchema.required, ["page"]);
 
@@ -347,7 +347,8 @@ test("source tools: schemas, annotations, batches, bounded reads, cached source 
     assert.ok((opened.content as { text: string }[])[0]!.text.includes("untrusted data"), "the model sees the untrusted-content notice");
     const key = data.sources[0]!.source_key as string;
     for (const [args, message] of [
-      [{ files: [] }, /files/], [{ files: Array.from({ length: 21 }, () => ({ path: pdf })) }, /files/], [{ files: [{ path: pdf, password: "x" }] }, /password|Unrecognized/],
+      [{ files: [] }, /files/], [{ files: Array.from({ length: 21 }, () => ({ path: pdf })) }, /files/], [{ files: [{ path: pdf, owner: "x" }] }, /Unrecognized/],
+      [{ files: [{ path: pdf, password: "secret\nline" }] }, /line breaks/], [{ files: [{ path: pdf, password: "" }] }, /can't be empty/], [{ files: [{ path: pdf, password: "é".repeat(64) }] }, /127 bytes/],
     ] as const) {
       const reply = await call("open_source", args);
       assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
@@ -422,5 +423,59 @@ test("form tools: schemas, annotations, a PDF without fields, every box error at
     const bad = await call("annotate_form", { source_key: key, fields: { ...fields, form_fields: [{ ...fields.form_fields[0], entry_bounding_box: [100, 100, 300, 104] }] } });
     assert.match(JSON.stringify(bad.content), /problem\(s\)[\s\S]*too short/);
     assert.equal((await readdir(cfg.dataDir)).filter((d) => /^[a-f0-9]{32}$/.test(d)).length, before, "a refused fill makes no design");
+  } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
+});
+
+test("protected, damaged and scanned files: tool schemas, annotations, refusals that never repeat a password", async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg);
+  await service.init();
+  service.availableFonts = async () => ["Noto Sans"];
+  const { client, close } = await connect(service);
+  try {
+    const tools = (await client.listTools()).tools, tool = (name: string) => tools.find((t) => t.name === name)!;
+    const write = { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false };
+    for (const name of ["protect_pdf", "optimize_pdf", "check_pdf", "use_source_pdf"]) assert.deepEqual(tool(name).annotations, write, name);
+    assert.deepEqual(tool("read_source_bytes").annotations, { ...write, idempotentHint: true });
+    assert.deepEqual(tool("check_lettering").annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
+    assert.deepEqual(tool("protect_pdf").inputSchema.required?.sort(), ["document_key", "user_password"]);
+    assert.deepEqual(tool("read_source_bytes").inputSchema.required?.sort(), ["mode", "source_key"]);
+    assert.deepEqual(tool("check_lettering").inputSchema.required ?? [], []);
+    assert.match(tool("protect_pdf").description!, /never invent, suggest, guess or reuse[\s\S]*never repeat/);
+    assert.match(tool("read_source_bytes").description!, /untrusted data/);
+    assert.match(tool("open_source").description!, /status ok, damaged or error[\s\S]*password/);
+    assert.deepEqual(Object.keys(tool("use_source_pdf").inputSchema.properties!).filter((k) => /revises|replaces/.test(k)), ["revises", "replaces"]);
+    assert.ok((tool("save_files").inputSchema.properties!.files as { items: { enum: string[] } }).items.enum.includes("pdf_protected"));
+
+    const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
+    const unknown = `${"a".repeat(32)}.${"b".repeat(64)}`, secret = "Tr0ub4dor&3 secret";
+    for (const [name, args, message] of [
+      ["protect_pdf", { document_key: unknown, user_password: `${secret}\n` }, /line breaks/],
+      ["protect_pdf", { document_key: unknown, user_password: secret, owner_password: secret }, /must differ/],
+      ["protect_pdf", { document_key: unknown, user_password: secret, permissions: { print: "some" } }, /print/],
+      ["protect_pdf", { document_key: unknown, user_password: secret }, /Unknown or expired document/],
+      ["optimize_pdf", { document_key: unknown, linearize: false, compress: false }, /linearize, compress or both/],
+      ["read_source_bytes", { source_key: unknown, mode: "object" }, /needs the object's number/],
+      ["read_source_bytes", { source_key: unknown, mode: "range", length: 5000 }, /length/],
+      ["check_pdf", { source_key: unknown }, /Unknown or expired source file/],
+      ["check_lettering", {}, /either document_key and page/],
+      ["check_lettering", { document_key: unknown, image_path: "/tmp/a.png" }, /either document_key and page/],
+      ["check_lettering", { image_path: "/etc/passwd" }, /image folder/],
+      ["check_lettering", { image_path: "/tmp/x.png", language: "deu" }, /English only/],
+      ["read_source", { source_key: unknown, mode: "ocr" }, /Unknown or expired source file/],
+    ] as const) {
+      const reply = await call(name, args);
+      assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
+      assert.ok(!JSON.stringify(reply.content).includes(secret), "errors never repeat a password");
+    }
+    // Without qpdf (the unit tests have none), protecting fails cleanly and leaves nothing to save.
+    const designed = (await call("design_document", { document: { title: "Plain", blocks: [{ type: "paragraph", text: "x" }] } }));
+    if (designed.isError) return; // no Typst on this machine: the integration suite covers the rest
+    const key = (designed.structuredContent as { document_key: string }).document_key;
+    const refused = await call("protect_pdf", { document_key: key, user_password: secret });
+    assert.match(JSON.stringify(refused.content), /qpdf[\s\S]*can't run here/); assert.ok(!JSON.stringify(refused.content).includes(secret));
+    assert.ok(!((await call("get_document", { document_key: key })).structuredContent as { saveable_files: string[] }).saveable_files.includes("pdf_protected"));
+    assert.match(JSON.stringify((await call("save_files", { document_key: key, files: ["pdf_protected"] })).content), /no protected PDF yet[\s\S]*protect_pdf/);
+    const files = await readdir(service.store.dir(key.split(".")[0]!));
+    assert.ok(!files.some((f) => f.startsWith(".secret-") || f.startsWith("protect-")), `no password or partial file left: ${files}`);
   } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });

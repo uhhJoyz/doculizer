@@ -4,10 +4,15 @@ export class ToolError extends Error {}
 export async function run(binary: string, args: string[], cwd: string, timeoutMs = 60000, env: NodeJS.ProcessEnv = process.env): Promise<string> {
   return (await execute(binary, args, cwd, timeoutMs, env)).stdout;
 }
-// run(), also returning what the program printed on stderr (its warnings).
-export async function execute(binary: string, args: string[], cwd: string, timeoutMs = 60000, env: NodeJS.ProcessEnv = process.env): Promise<{ stdout: string; stderr: string }> {
+// run(), also returning what the program printed on stderr (its warnings) and its
+// exit code; codes lists the exit codes that count as success (qpdf exits 3 when
+// it succeeded with warnings).
+export async function execute(binary: string, args: string[], cwd: string, timeoutMs = 60000, env: NodeJS.ProcessEnv = process.env, codes = [0]): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(binary, args, { cwd, shell: false, env: { ...env, WORDCRAFT_NO_PREFS: "1", WORDCRAFT_REGION: "en-GB" }, stdio: ["ignore", "pipe", "pipe"] });
+    // Passwords reach a program only through a file the call writes for it: a
+    // WORDCRAFT_PASSWORD the user's environment happens to hold is never passed on.
+    const inherited = Object.fromEntries(Object.entries(env).filter(([name]) => !/^wordcraft_password$/i.test(name)));
+    const proc = spawn(binary, args, { cwd, shell: false, env: { ...inherited, WORDCRAFT_NO_PREFS: "1", WORDCRAFT_REGION: "en-GB" }, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "", exceeded = false, timedOut = false;
     const timer = setTimeout(() => { timedOut = true; proc.kill("SIGKILL"); }, timeoutMs);
     proc.stdout.on("data", (b: Buffer) => {
@@ -19,8 +24,8 @@ export async function execute(binary: string, args: string[], cwd: string, timeo
       clearTimeout(timer);
       if (timedOut) reject(new ToolError(`${binary} exceeded the ${timeoutMs}ms time limit`));
       else if (exceeded) reject(new ToolError(`${binary} output exceeded its safety limit`));
-      else if (code !== 0) reject(Object.assign(new ToolError(`${binary} failed (exit ${code}): ${stderr.slice(0, 4000)}`), { stderr }));
-      else resolve({ stdout, stderr });
+      else if (code === null || !codes.includes(code)) reject(Object.assign(new ToolError(`${binary} failed (exit ${code}): ${stderr.slice(0, 4000)}`), { stderr, code }));
+      else resolve({ stdout, stderr, code });
     });
   });
 }

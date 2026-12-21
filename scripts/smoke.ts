@@ -6,7 +6,10 @@
 // recreate a Typst-made PDF page for page with design_typst, checked against it, and
 // export that recreation as an editable Word copy, checked page by page, then
 // fill a fillable PDF form (Unicode text in the bundled Noto Sans) and write
-// entries onto a form without fields, checked first.
+// entries onto a form without fields, checked first, then protect and optimize a
+// PDF with the bundled qpdf and open it with its password, repair a truncated
+// PDF, recover a broken one from its bytes, OCR a scanned page and check the
+// banner's lettering with the bundled tesseract.js.
 // Uses temporary data and output folders; the user's own files are untouched.
 //
 //   <plugin>/runtime/node build/smoke.mjs <plugin>
@@ -48,9 +51,11 @@ try {
   await Promise.all([doculizer.ready, vectorcraft.ready]);
   const docs = doculizer.client, art = vectorcraft.client;
   const tools = (await docs.listTools()).tools.map((t) => t.name).sort(), artTools = (await art.listTools()).tools.map((t) => t.name);
-  check(tools.length === 19 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables", "design_typst", "check_user_edits", "fill_form", "check_form_boxes", "annotate_form"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
+  check(tools.length === 25 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables", "design_typst", "check_user_edits", "fill_form", "check_form_boxes", "annotate_form", "protect_pdf", "optimize_pdf", "check_pdf", "read_source_bytes", "use_source_pdf", "check_lettering"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
   for (const dir of ["standard_fonts", "cmaps", "wasm", "iccs"]) check((await stat(join(plugin, "pdfjs", dir))).isDirectory(), `pdf.js data ${dir} missing`);
-  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md", "user-edits.md", "forms.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
+  for (const file of ["eng.traineddata.gz", "tesseract-core-simd-lstm.wasm", "tesseract-core-lstm.wasm"]) check((await stat(join(plugin, "tesseract", file))).isFile(), `OCR data ${file} missing`);
+  check((await stat(join(plugin, "server", "ocr-worker.mjs"))).isFile(), "OCR worker missing");
+  for (const file of ["images.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md", "user-edits.md", "forms.md", "security-and-repair.md", "troubleshooting.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);
   check(["draw_shape", "export", "render_preview"].every((t) => artTools.includes(t)), `VectorCraft tools missing: ${artTools}`);
   step(`connected; ${tools.length} Doculizer tools, ${artTools.length} VectorCraft tools`);
   check((await call(docs, "get_preferences")).structuredContent.status === "not_configured", "fresh data dir should be unconfigured");
@@ -207,6 +212,39 @@ try {
   const annotated = await call(docs, "annotate_form", { source_key: flat.source_key, fields: entries });
   check(annotated.structuredContent.written.length === 2 && annotated.content.some((c) => c.type === "image"), `annotate_form: ${JSON.stringify(annotated.structuredContent)}`);
   step("forms: read and filled a fillable form (Noto Sans for Polish letters, values read back from the saved PDF), checked and wrote entries on a form without fields");
+  // Protected, damaged and scanned files: the bundled qpdf and tesseract.js.
+  const password = "smoke Pass 9";
+  const optimized = (await call(docs, "optimize_pdf", { document_key: key })).structuredContent.optimized;
+  check(optimized.linearized === true && optimized.bytes_after > 0, `optimize_pdf: ${JSON.stringify(optimized)}`);
+  const shielded = (await call(docs, "protect_pdf", { document_key: key, user_password: password, permissions: { print: "low", modify: false } })).structuredContent;
+  check(shielded.protected.from === "optimized" && !JSON.stringify(shielded).includes(password), `protect_pdf: ${JSON.stringify(shielded)}`);
+  const lockedPath = (await call(docs, "save_files", { document_key: key, files: ["pdf_protected"] })).structuredContent.saved[0].path as string;
+  const reopened = (await call(docs, "open_source", { files: [{ path: lockedPath }, { path: lockedPath, password }] })).structuredContent.sources as Record<string, any>[];
+  check(reopened[0]!.status === "error" && reopened[0]!.encrypted === true && reopened[1]!.status === "ok" && reopened[1]!.protection.permissions.print === "low" && !JSON.stringify(reopened).includes(password), `protected copy reopened: ${JSON.stringify(reopened)}`);
+  const memo = (await readFile(pdfPath)).toString("latin1");
+  await writeFile(join(temp, "truncated.pdf"), Buffer.from(memo.slice(0, memo.lastIndexOf("startxref")), "latin1"));
+  const catalog = memo.lastIndexOf(" obj", memo.indexOf("/Type/Catalog"));
+  await writeFile(join(temp, "garbage.pdf"), Buffer.from(memo.slice(0, memo.lastIndexOf("\n", catalog)) + "\n" + "\u0000\u00ffgarbage".repeat(80), "latin1"));
+  const [cut, garbage] = (await call(docs, "open_source", { files: [{ path: join(temp, "truncated.pdf") }, { path: join(temp, "garbage.pdf") }] })).structuredContent.sources as Record<string, any>[];
+  const repaired = (await call(docs, "check_pdf", { source_key: cut!.source_key, repair: true })).structuredContent;
+  check(repaired.status === "warnings" && repaired.repaired.status === "ok" && (await read(repaired.repaired.source_key, "text")).pages[0].text.includes(proposal.title), `check_pdf repair: ${JSON.stringify(repaired).slice(0, 600)}`);
+  check(garbage!.status === "damaged", `garbage PDF: ${JSON.stringify(garbage)}`);
+  const pageObjects = (await call(docs, "read_source_bytes", { source_key: garbage!.source_key, mode: "objects", type: "Page" })).structuredContent.objects as { n: number }[];
+  const rawPage = (await call(docs, "read_source_bytes", { source_key: garbage!.source_key, mode: "object", object: pageObjects[0]!.n })).structuredContent;
+  check(rawPage.text_runs.map((r: { text: string }) => r.text).join(" ").includes(proposal.title), `read_source_bytes: ${JSON.stringify(rawPage).slice(0, 600)}`);
+  step(`qpdf: optimized (${optimized.bytes_before} -> ${optimized.bytes_after} bytes) and protected a PDF, reopened it with its password; repaired a truncated PDF; recovered a broken one's text from its bytes`);
+  const scanSource = join(temp, "scan.typ");
+  await writeFile(scanSource, '#set page(width: 420pt, height: 200pt, margin: 30pt)\n#set text(font: "Noto Sans", size: 16pt)\nScanned invoice 48213\n\nPayable within thirty days.\n');
+  const typstBin = join(plugin, "tools", `typst${process.platform === "win32" ? ".exe" : ""}`);
+  execFileSync(typstBin, ["compile", "--font-path", join(plugin, "fonts"), "--format", "png", "--ppi", "200", scanSource, join(temp, "scan.png")], { stdio: "pipe" });
+  await writeFile(join(temp, "scanned.typ"), '#set page(width: 420pt, height: 200pt, margin: 0pt)\n#image("scan.png", width: 100%)\n');
+  execFileSync(typstBin, ["compile", join(temp, "scanned.typ"), join(temp, "scanned.pdf")], { stdio: "pipe" });
+  const scanned = (await call(docs, "open_source", { files: [{ path: join(temp, "scanned.pdf") }] })).structuredContent.sources[0];
+  const ocr = (await call(docs, "read_source", { source_key: scanned.source_key, mode: "ocr" })).structuredContent.pages[0];
+  check(scanned.pages[0].has_text_layer === false && /Scanned invoice 48213/.test(ocr.text) && /Payable within thirty days/.test(ocr.text) && ocr.words.every((w: { confidence: number }) => w.confidence >= 0), `OCR: ${JSON.stringify(ocr).slice(0, 600)}`);
+  const lettering = (await call(docs, "check_lettering", { document_key: key, page: 1 })).structuredContent;
+  check(lettering.text.includes("library"), `check_lettering: ${lettering.text.slice(0, 300)}`);
+  step(`OCR (bundled tesseract.js, mean confidence ${ocr.ocr.mean_confidence}): read a scanned page; check_lettering read page 1 of the proposal`);
   const shown = await call(docs, "show_document", { document_key: key });
   const previews = (shown._meta as Record<string, string[]>)["doculizer/previews"]!;
   check(previews.length === pages && previews.every((p) => p.startsWith("data:image/png;base64,")), "preview card needs every page inline");
