@@ -4,7 +4,7 @@ Read this when the user wants one of their files reproduced as a new PDF that lo
 
 ## The goal
 
-Every page of the recreation passes `design_typst`'s comparison with the source page it recreates. A recreation is rebuilt from real text, shapes and the file's own embedded images. It never contains the original file or a picture of a whole page: PDF assets are refused, and the comparison fails a page whose text is not real text (`text_chars`).
+Every page of the recreation passes `design_typst`'s comparison with the source page it recreates. A recreation is rebuilt from real text, shapes and the file's own embedded images. It never contains the original file or a picture of a whole page: PDF assets are refused, and the comparison fails a page whose text is not real text (`text_chars`). A PDF form the user wants filled in is the one case with stricter rules (see **Forms to fill** below).
 
 ## Rules
 
@@ -17,11 +17,23 @@ Every page of the recreation passes `design_typst`'s comparison with the source 
 ## Workflow
 
 1. `open_source` the file; note `page_count`, each page's `width_pt` and `height_pt`, and pages without a text layer.
-2. For the pages of this part (at most 20 per call, following `next_cursor`), `read_source` with mode `words` (text, `x`, `baseline`, `font`, `size`, `bold`, `italic`, `color`), `vectors` (lines, rectangles, paths with stroke, fill, width, dash) and `images` (PNG files exported into the image folder, with boxes). Read `annotations` too if links should keep working.
+2. For the pages of this part (at most 20 per call, following `next_cursor`), `read_source` with mode `words` (text, `x`, `baseline`, `font`, `size`, `bold`, `italic`, `color`), `vectors` (lines, rectangles, paths with stroke, fill, width, dash) and `images` (each embedded image exported into the image folder exactly as the file has it: a JPEG's own data where it shows as is, else PNG; with boxes). Read `annotations` too if links should keep working.
 3. Write the Typst: one function per page placing every element at its position, then one `#page` call per page at the source page's exact size (template below).
-4. Call `design_typst` with `title`, `typst`, `assets` (each exported image as `{ "name": "p1-1.png", "path": "<path read_source returned>" }`) and `compare_to: { "sources": [{ "source_key": "…" }] }`.
+4. Call `design_typst` with `title`, `typst`, `assets` (each exported image as `{ "name": "p1-1.png", "path": "<path read_source returned>" }`, named with its file's extension, `.png` or `.jpg`) and `compare_to: { "sources": [{ "source_key": "…" }] }`.
 5. Study `comparison`: per page `pass`, `missing_pct` (source ink the recreation lacks), `extra_pct` (recreation ink the source lacks), `largest_patch_px`, `text_chars` and `differences` (the largest unmatched areas, in points). Difference images come with the first failing pages: red is only in the source, blue only in the recreation, purple is in both with different colors, grey matched. Zoom into the same `region` of the design (`document_key`) and the source (`source_key`) with `get_page_preview` to see what differs.
-6. Fix the Typst and call `design_typst` again with `replaces` set to the failed attempt's `document_key` (it is discarded, so retries don't fill storage), until `comparison.pass` is true. Stop after five rounds for a part: then tell the user which pages still differ, by how much and how (from the differences and diff images), and ask whether to deliver it as is.
+6. Fix the Typst and call `design_typst` again with `replaces` set to the failed attempt's `document_key` (it is discarded, so retries don't fill storage), until `comparison.pass` is true. Stop after five rounds for a part: then tell the user which pages still differ, by how much and how (from the differences and diff images), and ask whether to deliver it as is (a form to fill is only filled on a recreation that passes).
+
+## Forms to fill
+
+A PDF form the user wants filled in is recreated first and then filled ([forms.md](forms.md)), with three differences:
+
+- `compare_to` adds `"form": true`: the strict form check (`tolerance_px` at most 2, at most 0.3% of ink missing or extra, no unmatched patch over 16 pixels) against the form's pages **without their fillable fields**, with one source and all its pages in order. The passing design's `document_key` is the `recreation_key` that `fill_form` and `annotate_form` take.
+- Leave out everything `read_source` marks `field: true` (a field's value, border, background or check mark): the form's own fields are copied back in when it is filled.
+- **Images are copied directly from the form**: only the files `read_source` mode `images` exported from it, unchanged, each at its exact box with `fit: "stretch"`. Never redraw, regenerate, trace or draw them with VectorCraft; `design_typst` refuses any other asset for a form recreation.
+
+Use the form's exact fonts and positions (the strict check needs the same glyphs): standard PDF fonts that aren't embedded are drawn as Nimbus Sans (Helvetica), Nimbus Roman (Times) and Nimbus Mono PS (Courier), when `other_fonts` lists them; if words drift by a pixel or two along their length, the form isn't kerned: add `#set text(kerning: false)`.
+
+## Scanned pages
 
 A page with `has_text_layer: false` is a scan or photo of a page. Place the page's embedded image (from `read_source` `images`) as that page's content. To make it searchable, read its text with mode `ocr` and place each word over the image as invisible text at its box: `place(dx: x * 1pt, dy: y * 1pt, text(size: height * 1pt, fill: rgb(0, 0, 0, 0), "word"))`, the word in a string literal like all document text. The comparison still matches (invisible text adds no ink) and the PDF's text can be selected and searched. Tell the user the text layer comes from OCR and may contain misreadings (check `low_confidence` words first).
 
@@ -49,7 +61,7 @@ A page with `has_text_layer: false` is a scan or photo of a page. Place the page
 - **Words**: `at(x, baseline, text(font: <family>, size: <size>pt, weight: "bold" if bold, style: "italic" if italic, fill: rgb(<color>), "<word>"))`. The family comes from the PDF font name: `ABCDEF+NotoSans-BoldItalic` is Noto Sans, bold and italic. Placing each word is exact; you may place a whole line as one string where its spacing is natural, but justified lines need each word placed. A word with an `angle` turns about the start of its baseline, which `origin` gives: `at(<origin x>, <origin y>, rotate(<angle>deg, origin: bottom + left, reflow: false, text(…)))`.
 - **Lines and rectangles**: as above; `stroke: none` or `fill: none` where the vector has none. Dashes: `stroke: (paint: rgb("#333333"), thickness: 1pt, dash: (3pt, 1pt))`. Transparency: `rgb(r, g, b, alpha)` with alpha 0–255.
 - **Paths**: one inline SVG covering the page, in page points, with the path's `d`, fill, stroke and stroke width (`fill-rule="evenodd"` when `even_odd`).
-- **Images**: each exported PNG as an asset with a unique plain name (`p3-2.png`), placed at its box with `fit: "stretch"`.
+- **Images**: each exported image as an asset with a unique plain name and its file's extension (`p3-2.png`, `p3-3.jpg`), placed at its box with `fit: "stretch"`.
 - **Links**: `at(x, y, link("https://…", box(width: <w>pt, height: <h>pt)))` over the linked area, the URL as a string literal.
 - Give every page its own function (`page1`, `page2`…; prefix them per file when combining files, such as `a1`, `b1`) and its own `#page` call. Page operations are then edits of the `#page` calls.
 
@@ -86,6 +98,6 @@ Verify the watermarked pages against the originals with the watermark's area as 
 ## Delivery
 
 - Deliver what the saved output asks for, as for any design (`get_design_options` `delivery`; by default the PDF and an editable Word file): `export_docx` with `mode: "editable"`, then one `save_files` call with `pdf` and `docx_editable`. The Typst source only on request (`typst`; its assets are separate files).
-- Describe the PDF accurately: a recreated PDF, not the original file, whose pages each matched the original within the tolerance (or name the pages that didn't, and why). Mention substituted fonts, skipped or changed pages, and that the original's bookmarks, form fields and metadata are not carried over unless you rebuilt them.
+- Describe the PDF accurately: a recreated PDF, not the original file, whose pages each matched the original within the tolerance (or name the pages that didn't, and why). Mention substituted fonts, skipped or changed pages, and that the original's bookmarks, form fields and metadata are not carried over unless you rebuilt them (a form to fill gets its fields back from `fill_form`).
 - The editable Word file is a copy of the recreation's pages: editable text in text boxes placed as on the page, ruled tables as Word tables. Its export checks every page against the PDF; name the pages whose check failed and why (`export.pages` notes), and state its limits: text doesn't reflow between boxes, fonts must be installed, and the check uses WordCraft, not Microsoft Word ([word-exports.md](word-exports.md)). The visual (image-based) Word file only on request.
 - Keep each part's `document_key` for later page operations or exports.

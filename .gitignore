@@ -7,4 +7,5 @@ output/
 .DS_Store
 .tools/
 build/
+release/
 .cache/

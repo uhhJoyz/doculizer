@@ -1,4 +1,4 @@
-import { BACKGROUND_CHOICES, BRIGHTNESS_CHOICES, BRIGHTNESS_QUESTION, IMAGE_SOURCE_CHOICES, OUTPUT_CHOICES, PREFERENCES_VERSION } from "./preferences.js";
+import { BACKGROUND_CHOICES, BRIGHTNESS_CHOICES, BRIGHTNESS_QUESTION, IMAGE_SOURCE_CHOICES, OUTPUT_CHOICES, PREFERENCES_VERSION, type Preferences } from "./preferences.js";
 
 // Only trusted static labels/colors enter the HTML. Saved/user text is assigned to
 // input.value/textContent in the browser, never interpolated into markup or CSS.
@@ -11,6 +11,14 @@ const brightness = BRIGHTNESS_CHOICES.map((choice) => `<label class="option brig
   <span class="swatches" aria-hidden="true">${choice.swatches.map((swatch) => `<span class="swatch" data-hue-row="${swatch.id}" style="background-color:${swatch.css}"></span>`).join("")}</span>
   <span class="sr-only">${escapeHtml(choice.description)}; red, amber, green, cyan, blue and violet swatches.</span>
 </label>`).join("\n");
+// Words for the chat message the form sends after a save. Custom background
+// text stays out of it: the agent reads saved values with get_preferences.
+const summaryLabels: { [K in "image_source" | "brightness" | "output"]: Record<Preferences[K], string> } & { background: Record<Preferences["background"]["kind"], string> } = {
+  image_source: { bring_your_own: "my own images", stock: "stock photos", generated: "generated images" },
+  brightness: { vivid: "vivid colors", bright: "bright colors", soft: "soft colors" },
+  background: { black: "black background", white: "white background", custom: "custom background" },
+  output: { pdf: "PDF", word: "Word", both: "PDF and Word" },
+};
 
 // Dependency-free MCP Apps form. Durable state lives exclusively on the server.
 export const onboardingWidget = `<!doctype html>
@@ -38,12 +46,11 @@ export const onboardingWidget = `<!doctype html>
   #custom-text { width: 100%; padding: 10px; font: inherit; border: 1px solid var(--border); border-radius: 5px; background: var(--bg); color: var(--fg); }
   button { font: inherit; padding: 10px 20px; border: 2px solid var(--selected); border-radius: 7px; background: var(--selected); color: var(--bg); cursor: pointer; }
   button:disabled { opacity: .55; cursor: not-allowed; } #error { color: var(--error); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; } .actions #status { margin: 0; flex: 1 1 240px; }
   [hidden] { display: none !important; } .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style></head><body>
 <h2>Make Doculizer yours</h2>
 <p class="hint">Choose your defaults. Nothing is saved until you select Save.</p>
-<p id="status" role="status" aria-live="polite">Loading saved preferences…</p>
-<p id="error" role="alert"></p>
 <form id="preferences-form">
   <fieldset disabled><legend>How would you like to source images?</legend><div class="options">${radios("image_source", IMAGE_SOURCE_CHOICES.map((choice) => ({ ...choice, label: choice.id === "stock" ? "Internet stock photos (found by the agent)" : choice.label })))}</div>
     <p class="hint">Generated images are drawn with the bundled VectorCraft, or ChatGPT's own image generation for styles it can't draw. Stock photo search isn't available yet.</p>
@@ -54,10 +61,15 @@ export const onboardingWidget = `<!doctype html>
   </fieldset>
   <fieldset disabled><legend>Do you want to save your results as...</legend><div class="options">${radios("output", OUTPUT_CHOICES)}</div>
     <p class="hint">Both attaches a PDF and an editable Word file to each finished document.</p></fieldset>
-  <button id="save" type="button" disabled>Save</button>
+  <!-- Feedback sits beside Save: the card may scroll, and the top is out of view. -->
+  <div class="actions"><button id="save" type="button" disabled>Save</button><p id="status" role="status" aria-live="polite">Loading saved preferences…</p></div>
+  <p id="error" role="alert"></p>
 </form>
 <script>
-  const pending = new Map(); let next = 1, bridgeReady = false, loaded = false, blocked = false, dirty = false, saving = false;
+  // stored: the form was filled from saved preferences (or a confirmed save); with
+  // no edits since, Save reads "Saved" and stays off, so a click is never a no-op.
+  const pending = new Map(); let next = 1, bridgeReady = false, loaded = false, blocked = false, dirty = false, saving = false, stored = false;
+  const summaryLabels = ${JSON.stringify(summaryLabels)};
   const form = document.getElementById('preferences-form'), status = document.getElementById('status'), error = document.getElementById('error');
   const save = document.getElementById('save'), custom = document.getElementById('custom-background'), customText = document.getElementById('custom-text');
   const radios = Array.from(document.querySelectorAll('input[type="radio"]')), fields = Array.from(document.querySelectorAll('fieldset'));
@@ -97,8 +109,9 @@ export const onboardingWidget = `<!doctype html>
     const isCustom = selected('background') === 'custom';
     custom.hidden = !isCustom; customText.required = isCustom; customText.disabled = !isCustom || !loaded || blocked || saving;
     for (const field of fields) field.disabled = !loaded || blocked || saving;
-    save.disabled = !loaded || blocked || saving || (!bridgeReady && typeof window.openai?.callTool !== 'function') || !validPreferences(choices());
-    save.textContent = saving ? 'Saving…' : 'Save'; form.setAttribute('aria-busy', saving ? 'true' : 'false');
+    const unchanged = stored && !dirty;
+    save.disabled = !loaded || blocked || saving || unchanged || (!bridgeReady && typeof window.openai?.callTool !== 'function') || !validPreferences(choices());
+    save.textContent = saving ? 'Saving…' : unchanged ? 'Saved' : 'Save'; form.setAttribute('aria-busy', saving ? 'true' : 'false');
     notifySize();
   }
   function message(e) { return typeof e?.message === 'string' ? e.message : 'The host or server could not complete this operation.'; }
@@ -118,8 +131,8 @@ export const onboardingWidget = `<!doctype html>
     const p = data.preferences;
     for (const input of radios) input.checked = Boolean(p && input.value === (input.name === 'background' ? p.background.kind : p[input.name]));
     customText.value = p?.background.kind === 'custom' ? p.background.custom_text : '';
-    loaded = true; blocked = false; dirty = false; error.textContent = '';
-    status.textContent = p ? 'Saved preferences loaded. You can review and change them.' : 'Choose all four options, then select Save.';
+    loaded = true; blocked = false; dirty = false; stored = Boolean(p); error.textContent = '';
+    status.textContent = p ? 'These are your saved defaults. Change any choice, then select Save.' : 'Choose all four options, then select Save.';
     update();
   }
   function readFailed(e) { loaded = false; blocked = true; status.textContent = 'Preferences unavailable. Nothing has been changed.'; error.textContent = message(e); update(); }
@@ -157,9 +170,20 @@ export const onboardingWidget = `<!doctype html>
     try {
       const data = decode(await callTool('save_preferences', { preferences }));
       if (data.status !== 'configured' || data.saved !== true || !validPreferences(data.preferences)) throw new Error('The server did not confirm a successful save. Reopen setup to check your saved values.');
-      render(data, true); status.textContent = 'Preferences saved on this server.';
+      render(data, true); status.textContent = 'Saved on this computer. Doculizer will use these defaults in every chat.';
+      tellChat(data.preferences);
     } catch (e) { status.textContent = 'Save not confirmed. Your choices remain in this form.'; error.textContent = message(e); }
     finally { saving = false; update(); }
+  }
+  // The agent waits for the form, so a confirmed save posts a chat message that
+  // lets it carry on. Without that, the user has to return to the chat.
+  async function tellChat(p) {
+    const text = 'I saved my Doculizer defaults in the setup form: ' + [summaryLabels.image_source[p.image_source], summaryLabels.brightness[p.brightness], summaryLabels.background[p.background.kind], summaryLabels.output[p.output]].join(', ') + '.';
+    try {
+      if (bridgeReady) { if ((await rpc('ui/message', { role: 'user', content: [{ type: 'text', text }] }))?.isError) throw new Error('Message rejected'); }
+      else if (typeof window.openai?.sendFollowUpMessage === 'function') await window.openai.sendFollowUpMessage({ prompt: text });
+      else throw new Error('No chat message support');
+    } catch { if (stored && !dirty && !saving) status.textContent += ' Return to the chat to continue.'; }
   }
   // Saving is a bridge action, never an HTML form submission. Some supported
   // sandboxes omit allow-forms and suppress native submit events entirely.

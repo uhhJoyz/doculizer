@@ -2,11 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { PDFDocument, StandardFonts, degrees } from "pdf-lib";
+import { PDFDict, PDFDocument, PDFName, PDFString, StandardFonts, degrees, rgb } from "pdf-lib";
 import { config } from "../src/config.js";
 import { loadPdf, pageGraphics, type Graphics, type Word } from "../src/pdf.js";
 import {
-  checkLayout, checkValues, drawEntries, EntryFonts, fillFields, flattenFields, formFields, formLayoutSchema, formStructure, pdfjsFrame, shown, unfilledRequired, unshown, viewCopy, type FillValue, type Frame,
+  checkLayout, checkValues, copyFields, drawEntries, EntryFonts, fillFields, flattenFields, formFields, formLayoutSchema, formStructure, pdfjsFrame, shown, unfilledRequired, unshown, viewCopy, type FillValue, type Frame,
 } from "../src/forms.js";
 import { formChanges, readPdfPages } from "../src/edits.js";
 import { fillableForm } from "./form-fixture.js";
@@ -71,7 +71,7 @@ test("filled fields keep their form, get appearances viewers and pdf.js draw, an
     { field_id: "country", page: 1, value: "CA" }, { field_id: "langs", page: 1, value: ["English", "German"] }, { field_id: "code", page: 2, value: "AB12" },
   ];
   assert.deepEqual(await checkValues(fields, values, fonts), []);
-  assert.deepEqual(await fillFields(doc, fields, values, fonts), []);
+  await fillFields(doc, fields, values, fonts);
   const filled = await doc.save({ updateFieldAppearances: false }), after = await fieldsOf(filled), by = Object.fromEntries(after.map((f) => [f.field_id, f]));
   assert.deepEqual([by["applicant.name"]!.value, by.agree!.value, by.color!.value, by.country!.value, by.langs!.value, by.code!.value], ["Ada Lovelace", "Yes", "Blue", "CA", ["English", "German"], "AB12"]);
   // pdf.js maps each widget's appearance onto its rectangle: the value's words sit inside the field.
@@ -91,6 +91,80 @@ test("filled fields keep their form, get appearances viewers and pdf.js draw, an
   assert.equal(flatPage.annotations, 0);
   assert.ok(flatPage.words.some((w) => w.text === "Lovelace" && inside(w, box)));
   assert.ok((await graphics(flattened, 2)).words.some((w) => w.text === "AB12"));
+});
+
+// The fixture form's recreation as design_typst makes it: the same pages and printed text, no fields.
+async function recreation() {
+  const doc = await PDFDocument.create(), font = await doc.embedFont(StandardFonts.Helvetica);
+  doc.addPage([612, 792]).drawText("Name", { x: 50, y: 700, size: 12, font }); doc.addPage([612, 792]);
+  return doc;
+}
+
+test("form fields are marked in what pdf.js reads, and the form's printed pages leave them out", async () => {
+  const bytes = await fillableForm(), page = await graphics(bytes), word = (t: string) => page.words.find((w) => w.text === t);
+  assert.deepEqual([word("Name")?.field, word("X12")?.field], [undefined, true], "the read-only field's value is the field's, the label the page's");
+  assert.ok(page.shapes.some((s) => s.field) && page.shapes.every((s) => s.field), "the field borders are the fields'");
+  const printed = await viewCopy(bytes, false), seen = await graphics(printed!);
+  assert.deepEqual([seen.annotations, seen.words.map((w) => w.text), seen.shapes.length], [0, ["Name"], 0]);
+  assert.deepEqual(await fieldsOf(printed!), []);
+  assert.equal(await viewCopy(await (await PDFDocument.create()).save(), false), null, "nothing to drop");
+});
+
+test("a form's fields are copied into its recreation where the form shows them, filled there, read back and flattened", async () => {
+  const bytes = await fillableForm(), source = await fieldsOf(bytes), target = await recreation();
+  assert.deepEqual(copyFields(await PDFDocument.load(bytes), target), []);
+  const copied = await target.save({ updateFieldAppearances: false });
+  assert.deepEqual(await fieldsOf(copied), source, "the same names, types, pages, rects, boxes, options, values and flags");
+  assert.ok((await graphics(copied)).words.some((w) => w.text === "X12" && w.field && inside(w, source.find((f) => f.field_id === "office.use")!.box!)), "the read-only value shows where it did");
+  const values: FillValue[] = [{ field_id: "applicant.name", page: 1, value: "Ada Lovelace" }, { field_id: "agree", page: 1, value: "Yes" }, { field_id: "color", page: 1, value: "Blue" }, { field_id: "country", page: 1, value: "CA" }, { field_id: "code", page: 2, value: "AB12" }];
+  const fonts = await EntryFonts.open(target, null);
+  assert.deepEqual(await checkValues(source, values, fonts), []);
+  await fillFields(target, source, values, fonts);
+  const filled = await target.save({ updateFieldAppearances: false }), by = Object.fromEntries((await fieldsOf(filled)).map((f) => [f.field_id, f]));
+  assert.deepEqual([by["applicant.name"]!.value, by.agree!.value, by.color!.value, by.country!.value, by.code!.value, by["office.use"]!.value], ["Ada Lovelace", "Yes", "Blue", "CA", "AB12", "X12"]);
+  const page = await graphics(filled), box = by["applicant.name"]!.box!;
+  assert.ok(page.words.some((w) => w.text === "Lovelace" && inside(w, box)) && page.words.some((w) => w.text === "Name" && !w.field), "the value in its field, over the recreation's own text");
+  const flattened = await PDFDocument.load(filled);
+  flattenFields(flattened);
+  const flat = await flattened.save();
+  assert.deepEqual(await fieldsOf(flat), []);
+  assert.ok((await graphics(flat)).words.some((w) => w.text === "Lovelace" && inside(w, box) && !w.field), "flattened into the page content");
+});
+
+test("on a page the form turns with /Rotate, copied fields keep their displayed place and their values stand upright", async () => {
+  const form = await PDFDocument.create(), page = form.addPage([612, 792]);
+  page.setRotation(degrees(90));
+  // Upright on the turned page: the widget's own rotation (/MK /R) turns its appearance back.
+  const field = form.getForm().createTextField("turned");
+  field.addToPage(page, { x: 100, y: 300, width: 40, height: 200, borderColor: rgb(0, 0, 0) });
+  field.acroField.getWidgets()[0]!.getOrCreateAppearanceCharacteristics().setRotation(90);
+  field.setFontSize(12); field.setText("Ada");
+  const bytes = await form.save(), [before] = await fieldsOf(bytes), target = await PDFDocument.create();
+  target.addPage([792, 612]);
+  copyFields(await PDFDocument.load(bytes), target);
+  const copied = await target.save({ updateFieldAppearances: false }), [after] = await fieldsOf(copied);
+  assert.deepEqual([after!.box, after!.value], [before!.box, "Ada"]);
+  assert.deepEqual(after!.rect, [before!.box!.x, 612 - before!.box!.y - before!.box!.height, before!.box!.x + before!.box!.width, 612 - before!.box!.y].map((v) => Math.round(v * 100) / 100));
+  const [original, turned] = [await graphics(bytes), await graphics(copied)], word = (g: Graphics) => g.words.find((w) => w.text === "Ada")!;
+  assert.ok(word(original).angle === undefined && inside(word(original), before!.box!), JSON.stringify(word(original)));
+  assert.deepEqual([word(turned), turned.shapes], [word(original), original.shapes], "the form's own appearance shows the same on the unturned page");
+  const fonts = await EntryFonts.open(target, null);
+  await fillFields(target, [after!], [{ field_id: "turned", page: 1, value: "Bo" }], fonts);
+  const filled = (await graphics(await target.save({ updateFieldAppearances: false }))).words.find((w) => w.text === "Bo")!;
+  assert.ok(filled.angle === undefined && inside(filled, after!.box!), `a new value stands upright: ${JSON.stringify(filled)}`);
+});
+
+test("copying leaves field actions and a signature's value behind, and says so", async () => {
+  const doc = await PDFDocument.load(await fillableForm()), page = doc.getPage(1);
+  doc.getForm().getTextField("applicant.name").acroField.dict.set(PDFName.of("AA"), doc.context.obj({ K: { S: "JavaScript", JS: PDFString.of("app.alert(1)") } }));
+  const sig = doc.context.register(doc.context.obj({ FT: "Sig", T: PDFString.of("sign"), V: { Type: "Sig", Filter: "Adobe.PPKLite" }, Type: "Annot", Subtype: "Widget", Rect: [100, 100, 250, 130], P: page.ref }));
+  page.node.addAnnot(sig); doc.getForm().acroForm.addField(sig);
+  const target = await recreation(), notes = copyFields(doc, target);
+  assert.equal(notes.length, 2); assert.match(notes.join(" "), /scripts, calculations, submit buttons[\s\S]*signature was not copied/);
+  const copied = await PDFDocument.load(await target.save({ updateFieldAppearances: false })), dict = (name: string) => copied.getForm().getField(name).acroField.dict;
+  assert.equal(dict("applicant.name").has(PDFName.of("AA")), false);
+  assert.deepEqual([dict("sign").has(PDFName.of("V")), dict("sign").lookup(PDFName.of("FT"))?.toString()], [false, "/Sig"]);
+  assert.ok(copied.getPage(1).node.Annots()!.asArray().some((a) => copied.context.lookup(a) instanceof PDFDict && copied.context.lookup(a, PDFDict).get(PDFName.of("T"))?.toString() === "(sign)"), "the empty signature field is still there to sign");
 });
 
 test("text Helvetica can't encode is written in the bundled Noto Sans", { skip: !noto && "no Noto Sans file here" }, async () => {

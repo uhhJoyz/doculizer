@@ -10,6 +10,8 @@ import { detectTables, layoutText, plainText, toCsv, type Run, type Segment, typ
 import { fixturePages, makePdf, text } from "./pdf-fixture.js";
 import { MAX_OCR_PAGES } from "../src/sources.js";
 import { testConfig } from "./helpers.js";
+import { jpegLogo } from "./form-fixture.js";
+import { PDFDocument } from "pdf-lib";
 
 test("source files are recognized by their content, not their names", () => {
   const zip = (files: Record<string, string>) => Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([k, v]) => [k, strToU8(v)]))));
@@ -176,6 +178,30 @@ test("open_source and read_source: batches, metadata, every mode, cursors, image
     assert.ok(calls >= 2 && !cursor);
     assert.deepEqual(seen, [1, 2, 3, 4, 5].flatMap((p) => Array.from({ length: 70 }, (_, n) => line(p, n).trim())));
     await assert.rejects(service.sources.read(longSource!.source_key, "text", { from: 1, to: 21 }), /at most 20 pages/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("images are exported as the file has them: a JPEG's own bytes, other images as PNG, each noted by content for form recreations", async () => {
+  const cfg = await testConfig(), service = new DocumentService(cfg), dir = cfg.dataDir;
+  await service.init();
+  try {
+    // The same JPEG twice (one image object), and a PNG pdf-lib stores Flate-compressed.
+    // pdf-lib reads the whole buffer under a Uint8Array: give it a copy.
+    const doc = await PDFDocument.create(), page = doc.addPage([300, 200]), jpeg = await doc.embedJpg(new Uint8Array(jpegLogo)), png = new PNG({ width: 3, height: 2 });
+    png.data.fill(200);
+    const flate = await doc.embedPng(PNG.sync.write(png));
+    page.drawImage(jpeg, { x: 10, y: 10, width: 80, height: 60 }); page.drawImage(jpeg, { x: 100, y: 10, width: 40, height: 30 }); page.drawImage(flate, { x: 200, y: 100, width: 30, height: 20 });
+    await writeFile(join(dir, "logo.pdf"), await doc.save());
+    const key = ((await service.sources.open([{ path: join(dir, "logo.pdf") }])).sources[0] as Record<string, any>).source_key as string;
+    const images = ((await service.sources.read(key, "images")) as Record<string, any>).pages[0].images as Record<string, any>[];
+    assert.deepEqual(images.map((i) => [i.path.slice(-4), i.pixel_width, i.pixel_height, i.x, i.y]), [[".jpg", 8, 6, 10, 130], [".jpg", 8, 6, 100, 160], [".png", 3, 2, 200, 80]]);
+    assert.deepEqual(await readFile(images[0]!.path), jpegLogo, "the JPEG's own bytes, unchanged");
+    assert.deepEqual(await readFile(images[1]!.path), jpegLogo, "each placement of it too");
+    const record = await service.sources.authorize(key);
+    for (const image of images) assert.equal(await service.sources.exported(record, await readFile(image.path)), true);
+    assert.equal(await service.sources.exported(record, PNG.sync.write(new PNG({ width: 1, height: 1 }))), false, "an image read_source didn't export");
+    assert.match(await service.sources.digest(record), /^[a-f0-9]{64}$/);
+    assert.equal(await service.sources.digest(record), await service.sources.digest(await service.sources.authorize(((await service.sources.open([{ path: join(dir, "logo.pdf") }])).sources[0] as Record<string, any>).source_key)), "the same file opened again");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

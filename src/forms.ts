@@ -1,18 +1,18 @@
 // Forms. A PDF's fillable fields as pdf.js reads them; the layout of a form
 // without fields (labels, rules, checkboxes, rows) for placing entries; the check
-// of those entries' boxes; and the two ways a form is filled, both on the user's
-// own PDF (a recreation would not be the official document): its fields set with
-// pdf-lib, appearances generated, or the entries' text drawn onto its pages.
-// Also the copy of a PDF with its annotations' appearances drawn into the page
-// content, so renderers that draw page content only (Typst) show what a PDF
-// viewer shows.
+// of those entries' boxes; the form's own fields copied into its recreation in
+// Typst, which is what gets filled; and the two ways it is filled: its fields
+// set with pdf-lib, appearances generated, or the entries' text drawn onto its
+// pages. Also the copy of a PDF with its annotations' appearances drawn into the
+// page content, so renderers that draw page content only (Typst) show what a PDF
+// viewer shows, and the copy without its fields that a recreation reproduces.
 //
 // Positions follow read_source: points on the page as displayed (rotation and
 // crop box applied), origin top left, y down. A field's rect is the PDF's own
 // [left, bottom, right, top] in page coordinates, y up.
 import { z } from "zod";
 import {
-  PDFAcroButton, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFRef, PDFStream, PDFTextField, PDFDropdown, PDFOptionList, PDFSignature,
+  PDFAcroButton, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFObjectCopier, PDFRef, PDFStream, PDFTextField, PDFDropdown, PDFOptionList,
   StandardFonts, concatTransformationMatrix, degrees, drawObject, popGraphicsState, pushGraphicsState, rgb, type PDFFont, type PDFObject, type PDFPage,
 } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
@@ -364,11 +364,11 @@ export async function checkValues(fields: FormField[], values: FillValue[], font
   return errors;
 }
 
-// Set the values (checked first) in the PDF's own fields with pdf-lib and give
-// the changed fields appearances, so every viewer shows them. Returns notes on
-// what else changed. The fields stay fillable unless flattened.
-export async function fillFields(doc: PDFDocument, fields: FormField[], values: FillValue[], fonts: EntryFonts): Promise<string[]> {
-  const form = doc.getForm(), byId = new Map(fields.map((f) => [f.field_id, f])), notes: string[] = [];
+// Set the values (checked first) in the fields of the form's recreation with
+// pdf-lib and give the changed fields appearances, so every viewer shows them.
+// The fields stay fillable unless flattened.
+export async function fillFields(doc: PDFDocument, fields: FormField[], values: FillValue[], fonts: EntryFonts): Promise<void> {
+  const form = doc.getForm(), byId = new Map(fields.map((f) => [f.field_id, f]));
   for (const v of values) {
     const info = byId.get(v.field_id)!, field = form.getFieldMaybe(v.field_id);
     if (!field) throw new ToolError(`pdf-lib cannot find the field ${JSON.stringify(v.field_id)} that pdf.js reads in this PDF; nothing was written.`);
@@ -402,9 +402,6 @@ export async function fillFields(doc: PDFDocument, fields: FormField[], values: 
       field.updateAppearances(picked.font);
     }
   }
-  if (form.getFields().some((f) => f instanceof PDFSignature && f.acroField.dict.has(PDFName.of("V")))) notes.push("The original PDF carries a digital signature. The filled copy is a rewritten file, so viewers will show that signature as no longer valid.");
-  if (form.hasXFA()) { form.deleteXFA(); notes.push("The form also had an XFA (Adobe LiveCycle) version, which Acrobat would show instead of the filled fields; it was removed."); }
-  return notes;
 }
 // The values a filled form still lacks: required fields left empty.
 export const unfilledRequired = (fields: FormField[], values: FillValue[]) => {
@@ -414,23 +411,100 @@ export const unfilledRequired = (fields: FormField[], values: FillValue[]) => {
 };
 
 // ---------------------------------------------------------------------------
-// Tool inputs. Forms keep the user's own PDF; the filled copy is a new design.
+// The form's fields copied into its recreation (the same pages at the same
+// sizes), which is then filled and stays fillable: every field with its name,
+// type, flags, options, value and default appearance, and each widget with its
+// appearances at the same place on the displayed page, turned with it where the
+// form's page has a /Rotate the recreation's lacks. Field actions (scripts,
+// calculations, submit buttons) stay behind, and so does a signature's value.
+// Returns notes on what stayed behind.
+const COPY_NOTES = {
+  actions: "The form's field actions (scripts, calculations, submit buttons) were not copied: the filled form runs no code and sends nothing.",
+  signature: "The form's digital signature was not copied: whoever signed it must sign the filled form again.",
+};
+export function copyFields(from: PDFDocument, to: PDFDocument): string[] {
+  const name = PDFName.of, acro = from.catalog.lookupMaybe(name("AcroForm"), PDFDict), roots = acro?.lookupMaybe(name("Fields"), PDFArray);
+  if (!acro || !roots) return [];
+  const copier = PDFObjectCopier.for(from.context, to.context), sources = from.getPages(), targets = to.getPages(), notes = new Set<string>(), turned = new Set<PDFStream>();
+  // Each widget's page: the one listing it in /Annots, else its /P.
+  const pageOf = new Map<string, number>();
+  sources.forEach((page, i) => { pageOf.set(page.ref.toString(), i); for (const a of page.node.Annots()?.asArray() ?? []) if (a instanceof PDFRef && !pageOf.has(a.toString())) pageOf.set(a.toString(), i); });
+  const numbers = (a: PDFArray | undefined) => a?.asArray().map((v) => v instanceof PDFNumber ? v.asNumber() : NaN);
+  const place = (item: PDFObject, dict: PDFDict, out: PDFDict, ref: PDFRef) => {
+    const p = dict.get(name("P")), index = pageOf.get(item instanceof PDFRef ? item.toString() : "") ?? (p instanceof PDFRef ? pageOf.get(p.toString()) : undefined);
+    const target = index === undefined ? undefined : targets[index];
+    if (!target) return;
+    const a = libFrame(sources[index!]!), b = libFrame(target), map = (x: number, y: number) => unshown(b, ...shown(a, x, y));
+    const r = normal(numbers(dict.lookupMaybe(name("Rect"), PDFArray))), [x0, y0] = map(r[0], r[1]), [x1, y1] = map(r[2], r[3]);
+    out.set(name("Rect"), to.context.obj([Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)].map(r2)));
+    if (a.rotation !== b.rotation) {
+      // The turn from the form's page to the recreation's, applied after each
+      // appearance's matrix (its box is then fitted onto the new rectangle), and
+      // the widget's own rotation, which appearances made for new values follow.
+      const [ox, oy] = map(0, 0), [ax, ay] = map(1, 0), [bx, by] = map(0, 1), t = [ax - ox, ay - oy, bx - ox, by - oy];
+      const states = out.lookupMaybe(name("AP"), PDFDict)?.values().map((v) => to.context.lookup(v)).flatMap((v) => v instanceof PDFDict ? v.values().map((s) => to.context.lookup(s)) : [v]) ?? [];
+      for (const s of states) {
+        if (!(s instanceof PDFStream) || turned.has(s)) continue;
+        turned.add(s);
+        const m = numbers(s.dict.lookupMaybe(name("Matrix"), PDFArray)) ?? [1, 0, 0, 1, 0, 0];
+        if (m.length !== 6 || m.some((v) => !Number.isFinite(v))) continue;
+        s.dict.set(name("Matrix"), to.context.obj([m[0]! * t[0]! + m[1]! * t[2]!, m[0]! * t[1]! + m[1]! * t[3]!, m[2]! * t[0]! + m[3]! * t[2]!, m[2]! * t[1]! + m[3]! * t[3]!, m[4]! * t[0]! + m[5]! * t[2]!, m[4]! * t[1]! + m[5]! * t[3]!]));
+      }
+      const mk = out.lookupMaybe(name("MK"), PDFDict) ?? to.context.obj({});
+      mk.set(name("R"), PDFNumber.of(quarter((mk.lookupMaybe(name("R"), PDFNumber)?.asNumber() ?? 0) - (a.rotation - b.rotation))));
+      out.set(name("MK"), mk);
+    }
+    out.set(name("P"), target.ref);
+    target.node.addAnnot(ref);
+  };
+  const left = ["P", "Parent", "Kids", "A", "AA", "OC", "StructParent"].map(name);
+  // A field and its kids (fields or widgets), linked up again in the recreation.
+  const copy = (item: PDFObject, parent: PDFRef | null, type: PDFName | undefined, signed: boolean, depth: number): PDFRef | null => {
+    const dict = from.context.lookup(item);
+    if (!(dict instanceof PDFDict) || depth > 32) return null;
+    const own = dict.lookupMaybe(name("FT"), PDFName) ?? type, clone = dict.clone(), widget = dict.lookupMaybe(name("Subtype"), PDFName) === name("Widget");
+    for (const k of left) clone.delete(k);
+    if (dict.has(name("A")) || dict.has(name("AA"))) notes.add(COPY_NOTES.actions);
+    if (own === name("Sig") && clone.has(name("V"))) { clone.delete(name("V")); clone.delete(name("Lock")); signed = true; notes.add(COPY_NOTES.signature); }
+    if (widget && signed) { clone.delete(name("AP")); clone.delete(name("AS")); } // the signature's picture
+    const out = copier.copy(clone) as PDFDict, ref = to.context.register(out);
+    if (parent) out.set(name("Parent"), parent);
+    const kids = dict.lookupMaybe(name("Kids"), PDFArray);
+    if (kids) out.set(name("Kids"), to.context.obj(kids.asArray().map((k) => copy(k, ref, own, signed, depth + 1)).filter((k) => !!k)));
+    if (widget) place(item, dict, out, ref);
+    return ref;
+  };
+  const form = to.context.obj({ Fields: roots.asArray().map((root) => copy(root, null, undefined, false, 0)).filter((k) => !!k) });
+  for (const k of ["DR", "DA", "Q", "NeedAppearances"]) { const v = acro.get(name(k)); if (v) form.set(name(k), copier.copy(v)); }
+  to.catalog.set(name("AcroForm"), to.context.register(form));
+  return [...notes];
+}
+// Each page's size as displayed, in points.
+export const displayedSizes = (doc: PDFDocument) => doc.getPages().map((page) => { const f = libFrame(page); return { width: r2(f.width), height: r2(f.height) }; });
+
+// ---------------------------------------------------------------------------
+// Tool inputs. A form is filled on its recreation (design_typst with compare_to
+// form) with its own fields copied in; the filled copy is a new design.
 const key = z.string().regex(/^[a-f0-9]{32}\.[a-f0-9]{64}$/);
 const sourceKey = key.describe("The source_key open_source returned for the form PDF");
+const recreated = {
+  source_key: sourceKey.optional().describe("The source_key open_source returned for the form PDF, with recreation_key. Omit both only to fill the same recreation again when revising or replacing a filled form"),
+  recreation_key: key.optional().describe("The document_key of the form's recreation: a design_typst design whose compare_to { sources: [{ source_key }], form: true } passed"),
+};
 export const checkFormBoxesShape = {
   source_key: sourceKey,
   fields: formLayoutSchema.describe("The entries to write: pages with their coordinate system, and form_fields"),
   preview_page: z.number().int().min(1).max(2000).optional().describe("Also return this page's image with every entry box outlined in red and every label box in blue"),
 };
 export const fillFormShape = {
-  source_key: sourceKey,
+  ...recreated,
   values: z.array(fillValueSchema).min(1).max(MAX_ENTRIES).describe("A value for every field being filled"),
   flatten: z.boolean().default(false).describe("Turn the fields into fixed page content so the values can't be changed; only when the user asks"),
-  title: text.min(1).max(300).optional().describe("Title, used for saved file names; default the form's file name plus (filled)"),
+  title: text.min(1).max(300).optional().describe("Title, used for saved file names; default the form's file name plus (filled), or the title of the filled form revised"),
   ...revisionShape,
 };
 export const annotateFormShape = {
-  source_key: sourceKey,
+  ...recreated,
   fields: formLayoutSchema.describe("The entries to write, checked with check_form_boxes first"),
   title: fillFormShape.title,
   ...revisionShape,
@@ -502,15 +576,27 @@ export function flattenFields(doc: PDFDocument) {
 }
 // A copy of a PDF showing what a viewer shows in its page content alone: fields
 // without appearances get them, then every visible annotation's appearance is
-// drawn in and that annotation dropped. Null when nothing needed drawing, or
-// when pdf-lib cannot read the file (an encrypted one, say).
-export async function viewCopy(bytes: Uint8Array): Promise<Uint8Array | null> {
+// drawn in and that annotation dropped. Without fields, the form's fields are
+// dropped instead of drawn: the form's printed pages, which its recreation
+// reproduces (the fields are copied back in). Null when nothing needed
+// changing, or when pdf-lib cannot read the file (an encrypted one, say).
+export async function viewCopy(bytes: Uint8Array, fields = true): Promise<Uint8Array | null> {
   let doc: PDFDocument;
   try { doc = await PDFDocument.load(bytes, { updateMetadata: false }); } catch { return null; }
-  try {
+  let dropped = 0;
+  if (!fields) {
+    for (const page of doc.getPages()) {
+      const annots = page.node.lookupMaybe(PDFName.of("Annots"), PDFArray);
+      if (!annots) continue;
+      const keep = annots.asArray().filter((item) => { const annot = doc.context.lookup(item); return !(annot instanceof PDFDict && isWidget(annot)); });
+      dropped += annots.size() - keep.length;
+      page.node.set(PDFName.of("Annots"), doc.context.obj(keep));
+    }
+    doc.catalog.delete(PDFName.of("AcroForm"));
+  } else try {
     if (doc.catalog.has(PDFName.of("AcroForm"))) doc.getForm().updateFieldAppearances();
   } catch { /* a field pdf-lib can't give an appearance keeps none */ }
-  return drawAnnotations(doc, () => true, false) ? doc.save({ updateFieldAppearances: false }) : null;
+  return drawAnnotations(doc, () => true, false) + dropped ? doc.save({ updateFieldAppearances: false }) : null;
 }
 // Open a PDF for changing with pdf-lib, with a clear error when it can't.
 export async function editablePdf(bytes: Uint8Array): Promise<PDFDocument> {

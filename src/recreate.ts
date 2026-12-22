@@ -1,13 +1,14 @@
 // Designs written directly in Typst (design_typst), mostly recreations of the
 // user's files: their input, the early check for package imports, and the check
-// of each page against the source page it recreates.
+// of each page against the source page it recreates (the strict one for a PDF
+// form's recreation, which is then filled).
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { PNG } from "pngjs";
 import { text } from "./model.js";
 import { charCount, loadPdf, pageInfo, textRuns, type Run } from "./pdf.js";
-import { crop, matchPages, matchPasses, MATCH, rotate } from "./raster.js";
+import { crop, FORM_MATCH, matchPages, matchPasses, MATCH, rotate } from "./raster.js";
 import type { SavedSource } from "./store.js";
 
 export const MAX_TYPST_BYTES = 400 * 1024, MAX_ASSETS = 30, MAX_DIFFS = 3;
@@ -34,6 +35,7 @@ export const compareSchema = z.object({
       .describe("Rectangles in design page points. added: the design may add ink there (a watermark, a stamp) but everything the source shows there must still match; changed: differences there are ignored"),
   }).strict()).max(MAX_PAGE_OPTIONS).optional().describe("Per design page: skip, rotate, crop or regions; other pages are compared as they are"),
   tolerance_px: z.number().int().min(0).max(6).default(3).describe("How far, in pixels at 144 DPI, a pixel may be from its match"),
+  form: z.boolean().optional().describe(`The recreation of a PDF form to fill (reference/forms.md): the strict form check (tolerance_px at most ${FORM_MATCH.tolerance}, at most ${FORM_MATCH.maxUnmatched * 100}% of ink missing or extra, no unmatched patch over ${FORM_MATCH.maxPatch} pixels) against the form's pages without their fillable fields, which fill_form and annotate_form copy back in. One source, all its pages in order, no page options, and only images read_source exported from it as assets. A passing design's document_key is the recreation_key they take`),
 }).strict();
 export type CompareTo = z.infer<typeof compareSchema>;
 // The design a new one follows: revises keeps it as an earlier revision; replaces
@@ -60,6 +62,7 @@ export const typstDesignSchema = z.object(typstDesignShape).strict().superRefine
   names.forEach((name, i) => { if (names.indexOf(name) !== i) ctx.addIssue({ code: "custom", path: ["assets", i, "name"], message: "Asset names must be unique" }); });
   const pages = d.compare_to?.pages?.map((p) => p.page) ?? [];
   pages.forEach((page, i) => { if (pages.indexOf(page) !== i) ctx.addIssue({ code: "custom", path: ["compare_to", "pages", i, "page"], message: "List each design page once" }); });
+  if (d.compare_to?.form && (d.compare_to.sources.length > 1 || d.compare_to.sources[0]!.pages || pages.length)) ctx.addIssue({ code: "custom", path: ["compare_to", "form"], message: "A form recreation pairs every page with the form's page in order: one source, all of its pages, and no skip, rotate, crop or regions" });
 });
 export type TypstDesign = z.infer<typeof typstDesignSchema>;
 
@@ -82,21 +85,24 @@ export interface PageCheck {
 }
 export interface Comparison {
   pass: boolean; tolerance_px: number; pages: PageCheck[];
+  form?: true; // the strict check of a form's recreation (compare_to form)
   unused_source_pages?: { count: number; first: { source: number; page: number }[] };
 }
 export const MATCH_RULE = `A page passes when its size matches the source page's (within 1 pt), at most ${MATCH.maxUnmatched * 100}% of the source's ink is missing (missing_pct) and at most ${MATCH.maxUnmatched * 100}% of the recreation's ink is extra (extra_pct), no patch of unmatched ink is larger than ${MATCH.maxPatch} pixels at 144 DPI (largest_patch_px), and the design page has real text for at least half the source's characters (text_chars). Ink matches ink of a similar color (or an anti-aliased lighter shade of it) within tolerance_px. differences lists the largest unmatched patches in points. Diff images: red is only in the source, blue only in the recreation, purple both (a color change), grey matched, pale blue allowed by regions.`;
+export const FORM_RULE = `A form recreation (form: true) passes the strict form check instead: tolerance_px at most ${FORM_MATCH.tolerance}, at most ${FORM_MATCH.maxUnmatched * 100}% missing or extra, no patch over ${FORM_MATCH.maxPatch} pixels, against the form's pages without their fillable fields (anything drawn where a field shows its border, background or value is extra: the fields are copied back in when the form is filled).`;
 
 const r1 = (n: number) => Math.round(n * 10) / 10, r2 = (n: number) => Math.round(n * 100) / 100;
 export interface CompareJob {
   dir: string; sizes: [number, number][]; chars: number[]; // the design's job folder (page-N.png), page sizes in points and characters of text
   dpi: number; pdfjsData: string; options: CompareTo;
   sources: { record: SavedSource; dir: string; pages: number[] }[];
-  render(record: SavedSource, pages: number[]): Promise<void>; // fills the source's page-N.png cache
+  render(record: SavedSource, pages: number[]): Promise<string>; // fills the source's <stem>-N.png cache, returns the stem
 }
 // Pairs the design's pages with the listed source pages in order and compares
 // each pair at the preview resolution. Returns diff images for the first failing pages.
 export async function compareDesign(job: CompareJob): Promise<{ comparison: Comparison; diffs: { page: number; png: Buffer }[] }> {
   const { options, sources } = job, scale = job.dpi / 144, px = job.dpi / 72;
+  const form = !!options.form, tolerance = form ? Math.min(options.tolerance_px, FORM_MATCH.tolerance) : options.tolerance_px;
   const settings = new Map((options.pages ?? []).map((p) => [p.page, p]));
   const total = sources.reduce((n, s) => n + s.pages.length, 0);
   const sourceAt = (k: number) => { let i = 0; while (k >= sources[i]!.pages.length) k -= sources[i++]!.pages.length; return { index: i, page: sources[i]!.pages[k]! }; };
@@ -139,14 +145,15 @@ export async function compareDesign(job: CompareJob): Promise<{ comparison: Comp
     }
     compared.push({ check, set, source, runs });
   }
+  const stems: string[] = [];
   for (const [index, source] of sources.entries()) {
     const needed = [...new Set(compared.filter((c) => c.source.index === index).map((c) => c.source.page))];
-    if (needed.length) await job.render(source.record, needed); // one Typst run per file
+    if (needed.length) stems[index] = await job.render(source.record, needed); // one Typst run per file
   }
   const diffs: { page: number; png: Buffer }[] = [];
   for (const { check, set, source, runs } of compared) {
     const page = check.page, turn = set?.rotate ?? 0, cut = set?.crop;
-    let reference: PNG = PNG.sync.read(await readFile(join(sources[source.index]!.dir, `page-${source.page}.png`)));
+    let reference: PNG = PNG.sync.read(await readFile(join(sources[source.index]!.dir, `${stems[source.index]}-${source.page}.png`)));
     if (cut) {
       const x = Math.min(reference.width - 1, Math.round(cut.x * px)), y = Math.min(reference.height - 1, Math.round(cut.y * px));
       reference = crop(reference, { x, y, width: Math.min(reference.width - x, Math.round(cut.width * px)), height: Math.min(reference.height - y, Math.round(cut.height * px)) });
@@ -154,20 +161,20 @@ export async function compareDesign(job: CompareJob): Promise<{ comparison: Comp
     reference = rotate(reference, turn);
     const design = PNG.sync.read(await readFile(join(job.dir, `page-${page}.png`)));
     const regions = (set?.regions ?? []).map((r) => ({ x: r.x * px, y: r.y * px, width: r.width * px, height: r.height * px, allow: r.allow }));
-    const m = matchPages(reference, design, options.tolerance_px * scale, regions, scale);
+    const m = matchPages(reference, design, tolerance * scale, regions, scale);
     // Text kept as text: the design must have real text for at least half of the
     // source's characters (on the cropped part), not a picture of it.
     const shown = cut ? runs.filter((r) => r.x >= cut.x - 1 && r.x <= cut.x + cut.width && r.y >= cut.y && r.y <= cut.y + cut.height + 1) : runs;
     const chars = { source: charCount(shown), design: job.chars[page - 1] ?? 0 }, textKept = chars.source < 20 || chars.design * 2 >= chars.source;
     Object.assign(check, {
-      pass: matchPasses(m, scale) && textKept,
+      pass: matchPasses(m, scale, form ? FORM_MATCH : MATCH) && textKept,
       missing_pct: Math.round(m.missing * 1e5) / 1e3, extra_pct: Math.round(m.extra * 1e5) / 1e3, largest_patch_px: Math.round(m.largest / (scale * scale)), text_chars: chars,
     });
     if (!check.pass && m.patches.length) check.differences = m.patches.map((p) => ({ x: r1(p.x / px), y: r1(p.y / px), width: r1(p.width / px), height: r1(p.height / px) }));
     if (!textKept) check.note = "The design page has far less real text than the source page: write the text as text, never as an image of it.";
     if (!check.pass && diffs.length < MAX_DIFFS) diffs.push({ page, png: PNG.sync.write(m.diff) });
   }
-  const unused = total - next, comparison: Comparison = { pass: pages.every((p) => p.pass) && unused <= 0, tolerance_px: options.tolerance_px, pages };
+  const unused = total - next, comparison: Comparison = { pass: pages.every((p) => p.pass) && unused <= 0, tolerance_px: tolerance, ...form ? { form: true as const } : {}, pages };
   if (unused > 0) comparison.unused_source_pages = { count: unused, first: Array.from({ length: Math.min(unused, 5) }, (_, k) => { const s = sourceAt(next + k); return { source: s.index + 1, page: s.page }; }) };
   return { comparison, diffs };
 }

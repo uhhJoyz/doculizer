@@ -6,6 +6,17 @@ import { PNG } from "pngjs";
 export interface Region { x: number; y: number; width: number; height: number }
 // PNG IHDR: width and height in pixels at bytes 16 and 20.
 export function pngSize(png: Buffer) { return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) }; }
+// A JPEG's pixel size and color components, from its frame header.
+export function jpegFrame(bytes: Buffer): { width: number; height: number; components: number } | null {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  for (let i = 2; i + 9 < bytes.length;) {
+    if (bytes[i] !== 0xff) { i++; continue; }
+    const marker = bytes[i + 1]!, length = bytes.readUInt16BE(i + 2);
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return { width: bytes.readUInt16BE(i + 7), height: bytes.readUInt16BE(i + 5), components: bytes[i + 9]! };
+    i += 2 + length;
+  }
+  return null;
+}
 export function crop(source: PNG, r: Region): PNG {
   const out = new PNG({ width: r.width, height: r.height });
   for (let y = 0; y < r.height; y++) {
@@ -72,6 +83,12 @@ export function comparePng(a: Buffer, b: Buffer): { mean: number; foreground: nu
 // MAX_PATCH: a page-wide fraction alone would let a missing word through on a
 // dense page.
 export const MATCH = { ink: 16, color: 64, blend: 32, maxUnmatched: 0.005, maxPatch: 40, cell: 4 } as const;
+// The strict check a PDF form's recreation passes before it is filled: ink at
+// most `tolerance` pixels from its match, and tighter limits. The form's own
+// fonts and placements match exactly; a metric-compatible substitute still
+// passes, a misplaced or redrawn element doesn't.
+export const FORM_MATCH = { tolerance: 2, maxUnmatched: 0.003, maxPatch: 16 } as const;
+export type MatchLimits = { maxUnmatched: number; maxPatch: number };
 export interface MatchRegion extends Region { allow: "added" | "changed" }
 export interface Match {
   missing: number; extra: number; // fractions of the source's and the recreation's ink left unmatched
@@ -188,4 +205,4 @@ export function matchPages(source: PNG, design: PNG, radius: number, regions: Ma
   return { missing: missing / Math.max(1, sourceInk), extra: extra / Math.max(1, designInk), largest: patches[0]?.pixels ?? 0, patches: patches.slice(0, 5), diff };
 }
 // Whether a comparison passes, with the limits scaled to the rendering's DPI / 144.
-export const matchPasses = (m: Match, scale = 1) => m.missing <= MATCH.maxUnmatched && m.extra <= MATCH.maxUnmatched && m.largest <= MATCH.maxPatch * scale * scale;
+export const matchPasses = (m: Match, scale = 1, limits: MatchLimits = MATCH) => m.missing <= limits.maxUnmatched && m.extra <= limits.maxUnmatched && m.largest <= limits.maxPatch * scale * scale;

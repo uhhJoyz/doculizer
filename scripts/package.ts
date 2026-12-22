@@ -212,6 +212,7 @@ for (const pkg of [...packages].sort()) {
   licenses.push(`## ${pkg.slice(pkg.lastIndexOf("node_modules/") + "node_modules/".length)}\n\n${license ? await readFile(join(pkg, license), "utf8") : await declared(pkg)}`);
 }
 await writeFile(join(out, "notices", "server-dependencies.md"), `# Bundled server dependencies\n\n${licenses.join("\n\n")}\n`);
+await copyFile("LICENSE", join(out, "LICENSE"));
 // pdf.js (bundled into the server) reads its standard fonts, CMaps, CMYK color
 // profile and image decoders (wasm) from files at run time: pdfjs/ holds them,
 // from the npm package verified by package-lock.json, each folder with its license.

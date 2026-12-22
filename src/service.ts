@@ -20,12 +20,12 @@ import { MAX_SOURCE_BYTES, SourceService, allows, pagesTypst, renderPdfPages, so
 import { Qpdf, WrongPassword, type Permissions } from "./qpdf.js";
 import { checkLanguage, meanConfidence, Ocr, ocrText, type OcrWord } from "./ocr.js";
 import {
-  annotateFormSchema, checkFormBoxesSchema, checkLayout, checkValues, drawEntries, editablePdf, EntryFonts, fillFields, fillFormSchema, flattenFields, formFields, unfilledRequired, viewCopy, type FormField,
+  annotateFormSchema, checkFormBoxesSchema, checkLayout, checkValues, copyFields, displayedSizes, drawEntries, editablePdf, EntryFonts, fillFields, fillFormSchema, flattenFields, formFields, unfilledRequired, viewCopy, type FormField,
 } from "./forms.js";
 import { PDFDocument } from "pdf-lib";
 import { charCount, loadPdf, pageInfo, textRuns } from "./pdf.js";
 import { compareDesign, MAX_PAGE_SIDE, packageImports, typstDesignSchema } from "./recreate.js";
-import { comparePng, cropPng, matchPages, matchPasses, outline, pngSize, type Region } from "./raster.js";
+import { comparePng, cropPng, jpegFrame, matchPages, matchPasses, outline, pngSize, type Region } from "./raster.js";
 import { PNG } from "pngjs";
 export { fileStem } from "./files.js";
 export { comparePng, cropPng, pngSize, type Region } from "./raster.js";
@@ -185,6 +185,8 @@ export class DocumentService {
       if (beyond) throw new ToolError(`compare_to.sources[${i}] lists page ${beyond}, but that file has ${record.pages} page(s).`);
       return { record, dir: this.store.dir(record.id), pages: pages ?? Array.from({ length: record.pages }, (_, k) => k + 1) };
     }));
+    // A form's recreation places only the form's own images, exactly as read_source exported them.
+    if (compare_to?.form) for (const { name, bytes } of files) if (!(await this.sources.exported(sources[0]!.record, bytes))) throw new ToolError(`Asset ${name} is not an image read_source exported from this form. A form's recreation places only the form's own images, copied from it exactly: read the form with read_source mode images (again if it was opened again) and use those files unchanged.`);
     const previous = await this.predecessor({ revises, replaces });
     return this.gate.use(async () => {
       const { record, documentKey } = await this.store.createTypst(title), dir = this.store.dir(record.id);
@@ -210,8 +212,10 @@ export class DocumentService {
         record.pages = record.sizes.length;
         let diffs: { page: number; png: Buffer }[] = [];
         if (compare_to) {
-          const checked = await compareDesign({ dir, sizes: record.sizes, chars, dpi: this.cfg.dpi, pdfjsData: this.cfg.pdfjsData, options: compare_to, sources, render: (source, pages) => this.sources.renderPages(source, pages) });
+          const checked = await compareDesign({ dir, sizes: record.sizes, chars, dpi: this.cfg.dpi, pdfjsData: this.cfg.pdfjsData, options: compare_to, sources, render: (source, pages) => this.sources.renderPages(source, pages, !compare_to.form) });
           record.comparison = checked.comparison; diffs = checked.diffs;
+          // A passing form recreation remembers the file it recreates: fill_form and annotate_form fill only that.
+          if (compare_to.form && checked.comparison.pass) record.form_source = await this.sources.digest(sources[0]!.record);
         }
         record.ancestors = await this.lineage(previous);
         await this.store.save(record);
@@ -512,7 +516,7 @@ export class DocumentService {
     const record = await this.authorize(documentKey);
     if (!isAbsolute(directory)) throw new ToolError("directory must be an absolute folder path");
     if (record.kind === "typst" && files.includes("spec")) throw new ToolError("A Typst design has no spec JSON; save typst for its source. Nothing was saved.");
-    if (record.kind === "pdf" && (files.includes("spec") || files.includes("typst"))) throw new ToolError("A filled form is the form's own PDF: it has no Typst source or spec JSON. Nothing was saved.");
+    if (record.kind === "pdf" && (files.includes("spec") || files.includes("typst"))) throw new ToolError("A filled form (or an opened PDF used as it is) is delivered as its PDF: it has no Typst source or spec JSON; a form's Typst is its recreation's. Nothing was saved.");
     const missing = files.map((file) => SAVE_FILES[file].mode).find((mode) => mode && !record.exports[mode]);
     if (missing) throw new ToolError(`This design has no ${missing} Word export yet. Call export_docx with mode "${missing}" first; nothing was saved.`);
     const copy = files.map((file) => SAVE_FILES[file].copy).find((c) => c && !record.copies?.[c]);
@@ -726,7 +730,8 @@ export class DocumentService {
     return diff;
   }
   // ---------------------------------------------------------------------------
-  // Forms: the user's own PDF filled in, kept as a design of kind "pdf".
+  // Forms: a form's recreation (design_typst with compare_to form) with the
+  // form's own fields copied in, filled, kept as a design of kind "pdf".
   //
   // check_form_boxes: the entries for a form without fields, checked against the
   // file's real pages; every problem at once. preview_page adds that page's image
@@ -749,42 +754,48 @@ export class DocumentService {
       return { result: { ...result, preview: { page: preview_page, page_width: image.width, page_height: image.height, outlined: rects.length } }, png: PNG.sync.write(outline(image, rects)) };
     });
   }
-  // fill_form: values set in the form's own fields with pdf-lib, every value
-  // checked first; the filled PDF becomes a new design.
+  // fill_form: values set in the form's fields, copied into its recreation, every
+  // value checked first; the filled PDF becomes a new design. read_back is what
+  // the filled PDF's fields hold, read back from it.
   async fillForm(input: unknown) {
-    const { source_key, values, flatten, title, revises, replaces } = fillFormSchema.parse(input);
-    const source = await this.formSource(source_key), previous = await this.predecessor({ revises, replaces });
-    if (!allows(source.source, "form") && !allows(source.source, "annotate")) throw new ToolError(RESTRICTED("filling in its form"));
+    const { source_key, recreation_key, values, flatten, title, revises, replaces } = fillFormSchema.parse(input);
+    const previous = await this.predecessor({ revises, replaces }), start = await this.formStart("fill_form", source_key, recreation_key, previous);
     return this.gate.use(async () => {
-      const fields = await this.sources.formFields(source);
-      if (!fields.some((f) => f.type !== "button" && f.type !== "signature")) throw new ToolError("This PDF has no fillable fields. Read it with read_source mode form_structure and write the entries with annotate_form (see reference/forms.md).");
-      const doc = await editablePdf(await readFile(join(this.store.dir(source.id), source.source.pdf))), fonts = await EntryFonts.open(doc, await this.unicodeFont());
+      const base = await this.formBase(start), fields = await this.pdfFields(base.pdf);
+      if (!fields.some((f) => f.type !== "button" && f.type !== "signature")) throw new ToolError("This form has no fillable fields. Read it with read_source mode form_structure and write the entries onto its recreation with annotate_form (see reference/forms.md).");
+      const doc = await editablePdf(base.pdf), fonts = await EntryFonts.open(doc, await this.unicodeFont());
       const errors = await checkValues(fields, values, fonts);
       if (errors.length) throw new ToolError(`The values have ${errors.length} problem(s); nothing was written. Fix them all, then call fill_form again:\n${listed(errors)}`);
-      const notes = await fillFields(doc, fields, values, fonts);
-      if (flatten) flattenFields(doc);
-      const made = await this.formDesign(title ?? `${fileStem(source.source.name.replace(/\.pdf$/i, ""))} (filled)`, { tool: "fill_form", source: source.source.name, values, flatten }, await doc.save({ updateFieldAppearances: false }), previous);
+      await fillFields(doc, fields, values, fonts);
+      let pdf = await doc.save({ updateFieldAppearances: false });
+      const given = new Set(values.map((v) => v.field_id)), empty = (v: FormField["value"]) => v === null || v === "" || v === "Off" || (Array.isArray(v) && !v.length);
+      const held = (await this.pdfFields(pdf)).filter((f) => given.has(f.field_id) || !empty(f.value)).slice(0, MAX_LISTED_VALUES);
+      // Flattened from the saved file: pdf-lib keeps a page's content as first saved.
+      if (flatten) { const flat = await editablePdf(pdf); flattenFields(flat); pdf = await flat.save({ updateFieldAppearances: false }); }
+      const made = await this.formDesign(title ?? start.title, { tool: "fill_form", source: start.name, values, flatten }, pdf, base.pdf, previous);
       const missing = unfilledRequired(fields, values);
-      return { ...made, filled: values.length, ...missing.length ? { unfilled_required: missing.slice(0, 200) } : {}, notes: [...notes, ...unprotected(source.source)] };
+      return { ...made, filled: values.length, read_back: held.map((f) => ({ field_id: f.field_id, page: f.page, value: f.value, ...given.has(f.field_id) ? {} : { not_given: true } })),
+        ...missing.length ? { unfilled_required: missing.slice(0, 200) } : {}, notes: base.notes };
     });
   }
-  // annotate_form: the entries' text drawn onto the pages of a form without
-  // fields, after the same check as check_form_boxes.
+  // annotate_form: the entries' text drawn onto the pages of a form's recreation,
+  // after the same check as check_form_boxes, and read back from the result.
   async annotateForm(input: unknown) {
-    const { source_key, fields, title, revises, replaces } = annotateFormSchema.parse(input);
-    const source = await this.formSource(source_key), previous = await this.predecessor({ revises, replaces });
-    if (!allows(source.source, "modify")) throw new ToolError(RESTRICTED("writing on its pages"));
+    const { source_key, recreation_key, fields, title, revises, replaces } = annotateFormSchema.parse(input);
+    const previous = await this.predecessor({ revises, replaces }), start = await this.formStart("annotate_form", source_key, recreation_key, previous);
     return this.gate.use(async () => {
-      const doc = await editablePdf(await readFile(join(this.store.dir(source.id), source.source.pdf))), fonts = await EntryFonts.open(doc, await this.unicodeFont());
-      const { errors, entries } = await checkLayout(fields, await this.sources.pageSizes(source), fonts);
+      const base = await this.formBase(start), doc = await editablePdf(base.pdf), fonts = await EntryFonts.open(doc, await this.unicodeFont());
+      const { errors, entries } = await checkLayout(fields, displayedSizes(doc), fonts);
       if (errors.length) throw new ToolError(`check_form_boxes finds ${errors.length} problem(s) in these entries; nothing was written. Fix them all, then call annotate_form again:\n${listed(errors)}`);
       if (!entries.length) throw new ToolError("No entry has text to write: give entry_text.text for the entries to fill in.");
       await drawEntries(doc, entries, fonts);
+      const pdf = await doc.save({ updateFieldAppearances: false }), pages = await readPdfPages(pdf.slice(), this.cfg.pdfjsData, MAX_PDF_PAGES);
+      const inside = (w: { x: number; y: number; width: number; height: number }, [x0, top, x1, bottom]: number[]) => w.x + w.width / 2 >= x0! && w.x + w.width / 2 <= x1! && w.y + w.height / 2 >= top! && w.y + w.height / 2 <= bottom!;
       const placed = entries.map((e) => ({ index: e.index, page: e.page, box: e.box }));
-      const made = await this.formDesign(title ?? `${fileStem(source.source.name.replace(/\.pdf$/i, ""))} (filled)`, { tool: "annotate_form", source: source.source.name, fields, entries: placed }, await doc.save(), previous);
-      const fillable = (await this.sources.formFields(source)).filter((f) => f.type !== "button" && f.type !== "signature").length;
-      return { ...made, written: entries.map((e) => ({ index: e.index, page: e.page, box_pt: e.box, lines: e.lines.length, font_size: e.size, ...e.font === "unicode" ? { font: "Noto Sans" } : {} })),
-        notes: [...fillable ? [`This PDF also has ${fillable} fillable field(s): fill those with fill_form instead, so they stay fillable.`] : [], ...unprotected(source.source)] };
+      const made = await this.formDesign(title ?? start.title, { tool: "annotate_form", source: start.name, fields, entries: placed }, pdf, base.pdf, previous);
+      const fillable = (await this.pdfFields(base.pdf)).filter((f) => f.type !== "button" && f.type !== "signature").length;
+      return { ...made, written: entries.map((e) => ({ index: e.index, page: e.page, box_pt: e.box, lines: e.lines.length, font_size: e.size, ...e.font === "unicode" ? { font: "Noto Sans" } : {}, read_back: pages[e.page - 1]!.words.filter((w) => inside(w, e.box)).map((w) => w.text).join(" ") })),
+        notes: [...fillable ? [`This form also has ${fillable} fillable field(s): fill those with fill_form instead, so they stay fillable.`] : [], ...base.notes] };
     });
   }
   private async formSource(key: string) {
@@ -792,12 +803,47 @@ export class DocumentService {
     if (source.source.kind !== "pdf") throw new ToolError(`This is a ${source.source.kind} file. Forms are filled in their own PDF: ask the user for the form as a PDF (a Word form is filled in Word).`);
     return source;
   }
-  // The filled PDF as a new design: its view copy for previews, its page sizes,
-  // page 1 rendered for the reply. The caller holds a renderer slot.
-  private async formDesign(title: string, form: FormMade, pdf: Uint8Array, previous: Awaited<ReturnType<DocumentService["predecessor"]>>) {
+  // What a fill starts from: the form (source_key) and its recreation
+  // (recreation_key), which must have passed the strict form check against this
+  // very file; or, with neither, the filled form a revision or retry follows.
+  private async formStart(tool: "fill_form" | "annotate_form", sourceKey: string | undefined, recreationKey: string | undefined, previous: Awaited<ReturnType<DocumentService["predecessor"]>>) {
+    const how = "Recreate the form first with design_typst and compare_to { sources: [{ source_key }], form: true } until every page passes (reference/forms.md)";
+    if (sourceKey || recreationKey) {
+      const source = sourceKey ? await this.formSource(sourceKey) : null;
+      if (source && (tool === "fill_form" ? !allows(source.source, "form") && !allows(source.source, "annotate") : !allows(source.source, "modify"))) throw new ToolError(RESTRICTED(tool === "fill_form" ? "filling in its form" : "writing on its pages"));
+      if (!source || !recreationKey) throw new ToolError(`Pass both source_key (the form PDF) and recreation_key (the document_key of its recreation): ${tool} fills the form's recreation. ${how}.`);
+      const recreation = await this.authorize(recreationKey);
+      if (recreation.kind !== "typst" || !recreation.form_source) throw new ToolError(`recreation_key is not a form recreation that passed the strict form check. ${how}, then pass that design's document_key.`);
+      if (recreation.form_source !== await this.sources.digest(source)) throw new ToolError("That recreation passed the form check against a different file. Pass this form's recreation, or check this recreation against this form: design_typst with its Typst and assets, compare_to { sources: [{ source_key }], form: true } and replaces.");
+      return { title: `${fileStem(source.source.name.replace(/\.pdf$/i, ""))} (filled)`, name: source.source.name, source, recreation };
+    }
+    const made = previous?.record.kind === "pdf" && previous.record.form.tool !== "use_source_pdf" ? previous.record : null;
+    if (!made) throw new ToolError(`Pass source_key (the form PDF) and recreation_key (the document_key of its recreation): ${tool} fills the form's recreation. ${how}. Only a revision or retry of a filled form (revises or replaces) may leave both out.`);
+    return { title: made.title, name: made.form.source, made };
+  }
+  // The PDF a fill starts from, with notes: the recreation with the form's own
+  // fields copied in, or the same base of the filled form it follows. The caller
+  // holds a renderer slot.
+  private async formBase(start: Awaited<ReturnType<DocumentService["formStart"]>>): Promise<{ pdf: Uint8Array; notes: string[] }> {
+    if (start.made) {
+      for (const dir of [this.store.dir(start.made.id), this.ledger.dir(start.made.id)]) {
+        const pdf = await readFile(join(dir, "base.pdf")).catch(() => null);
+        if (pdf) return { pdf: new Uint8Array(pdf), notes: [] };
+      }
+      throw new ToolError("That filled form was made by an earlier version of Doculizer, which filled the original PDF. Recreate the form (design_typst with compare_to form: true) and fill it with source_key and recreation_key.");
+    }
+    const doc = await editablePdf(await readFile(join(this.store.dir(start.recreation!.id), "document.pdf")));
+    const notes = copyFields(await editablePdf(await readFile(join(this.store.dir(start.source!.id), start.source!.source.pdf))), doc);
+    return { pdf: await doc.save({ updateFieldAppearances: false }), notes: [...notes, ...unprotected(start.source!.source)] };
+  }
+  // The filled PDF as a new design, with the base it was filled on: its view copy
+  // for previews, its page sizes, page 1 rendered for the reply. The caller holds
+  // a renderer slot.
+  private async formDesign(title: string, form: FormMade, pdf: Uint8Array, base: Uint8Array | null, previous: Awaited<ReturnType<DocumentService["predecessor"]>>) {
     const { record, documentKey } = await this.store.createPdf(title, form), dir = this.store.dir(record.id);
     try {
       await writeFile(join(dir, "document.pdf"), pdf, { mode: 0o600 });
+      if (base) await writeFile(join(dir, "base.pdf"), base, { mode: 0o600 });
       await this.formView(record);
       const doc = await loadPdf(new Uint8Array(pdf), this.cfg.pdfjsData);
       try { for (let n = 1; n <= doc.numPages; n++) { const page = await doc.getPage(n); try { const size = pageInfo(page); record.sizes.push([size.width_pt, size.height_pt]); } finally { page.cleanup(); } } }
@@ -873,7 +919,7 @@ export class DocumentService {
     const previous = await this.predecessor(link), stem = fileStem(info.name.replace(/\.pdf$/i, ""));
     return this.gate.use(async () => {
       const pdf = new Uint8Array(await readFile(join(this.store.dir(source.id), info.pdf)));
-      const made = await this.formDesign(title ?? `${stem}${info.repaired ? " (repaired)" : info.encryption ? " (unlocked)" : ""}`, { tool: "use_source_pdf", source: info.name, ...info.encryption ? { unlocked: true as const } : {}, ...info.repaired ? { repaired: true as const } : {} }, pdf, previous);
+      const made = await this.formDesign(title ?? `${stem}${info.repaired ? " (repaired)" : info.encryption ? " (unlocked)" : ""}`, { tool: "use_source_pdf", source: info.name, ...info.encryption ? { unlocked: true as const } : {}, ...info.repaired ? { repaired: true as const } : {} }, pdf, null, previous);
       return { ...made, notes: info.encryption ? ["This copy is not encrypted: its password is removed. Deliver it only when the user asked for that; protect_pdf protects it again."] : [] };
     });
   }
@@ -975,7 +1021,7 @@ export class DocumentService {
             return { source: "image", image_path: path, rendered_ppi: ppi, ...lettering(await session.read(png, ppi, "sparse", "the image"), size.width, size.height, 1, null) };
           } finally { await rm(dir, { recursive: true, force: true }); }
         }
-        const size = type === "png" ? pngSize(bytes) : jpegSize(bytes);
+        const size = type === "png" ? pngSize(bytes) : jpegFrame(bytes) ?? { width: 0, height: 0 };
         const words = await session.read(bytes, 72, "sparse", "the image");
         return { source: "image", image_path: path, ...lettering(words, size.width, size.height, 1, null), ...Math.max(size.width, size.height) < 800 ? { small_image: "A small image: lettering under about 20 pixels tall may be misread. Export it larger to check it." } : {} };
       });
@@ -1010,8 +1056,8 @@ interface CheckedFile {
 const MAX_ZOOM_PPI = 576, MAX_ZOOM_SIDE = 2000;
 // The preview card shows at most this many pages (a filled form may be long).
 const MAX_PREVIEW_PAGES = 50;
-// Problems listed in one form error, then a count of the rest.
-const MAX_LISTED_ERRORS = 100;
+// Problems listed in one form error, then a count of the rest; fields fill_form reads back.
+const MAX_LISTED_ERRORS = 100, MAX_LISTED_VALUES = 500;
 const listed = (errors: string[]) => `- ${errors.slice(0, MAX_LISTED_ERRORS).join("\n- ")}${errors.length > MAX_LISTED_ERRORS ? `\n- …and ${errors.length - MAX_LISTED_ERRORS} more` : ""}`;
 // Refusals for PDFs whose author restricts an action and that weren't opened with the owner password.
 const RESTRICTED = (what: string) => `This PDF's author doesn't allow ${what} without its owner password. Ask the user for the owner password and open the file again with it (open_source with password), or for an unrestricted copy. Never guess or try passwords.`;
@@ -1034,16 +1080,6 @@ function lettering(words: OcrWord[], width: number, height: number, k: number, c
     coordinates: crop ? "Boxes are in pixels of the full page preview (as get_page_preview's region): zoom into one to look at it." : "Boxes are in pixels of the image as read.",
     note: "Compare every word with the lettering you meant: a misspelt word, or one missing, means the lettering is wrong or cut off. low_confidence words need a zoomed look; at_edge words touch the edge of what was read and may be cut off. OCR misses decorative, curved or tiny lettering: view those zoomed in.",
   };
-}
-// A JPEG's pixel size, from its frame header.
-function jpegSize(bytes: Buffer) {
-  for (let i = 2; i + 9 < bytes.length;) {
-    if (bytes[i] !== 0xff) { i++; continue; }
-    const marker = bytes[i + 1]!, length = bytes.readUInt16BE(i + 2);
-    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return { width: bytes.readUInt16BE(i + 7), height: bytes.readUInt16BE(i + 5) };
-    i += 2 + length;
-  }
-  return { width: 0, height: 0 };
 }
 // An editable copy's pages are checked with the recreation check's default tolerance, in pixels at 144 DPI.
 const COPY_TOLERANCE = 3;

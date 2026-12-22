@@ -1,0 +1,108 @@
+name: release
+# A pushed tag v<version> builds, smoke-tests and publishes the GitHub Release;
+# running it by hand builds and smoke-tests only, keeping release/ as an artifact.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # Fail before building if the tag isn't the version plugin.json (and so package.json) carries.
+      - if: github.event_name == 'push'
+        run: test "$GITHUB_REF_NAME" = "v$(jq -r .version plugin.json)" || { echo "::error::Tag $GITHUB_REF_NAME does not match plugin.json's version $(jq -r .version plugin.json)"; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check && npm test
+      - run: npm run package -- linux-x64 && npm run package -- win32-x64
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      # Actions sets GITHUB_REPOSITORY: the installers download releases from this repository.
+      - run: npm run release
+      - run: sha256sum -c SHA256SUMS
+        working-directory: release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: release/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke
+          path: build/smoke.mjs
+          retention-days: 7
+          if-no-files-found: error
+
+  smoke-linux:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke
+      - run: |
+          mkdir extracted
+          tar -xzf release/doculizer-*-linux-x64.tar.gz -C extracted
+          extracted/doculizer-linux-x64/runtime/node smoke.mjs "$PWD/extracted/doculizer-linux-x64"
+
+  smoke-windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke
+      - run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Expand-Archive (Get-Item release\doculizer-*-win32-x64.zip).FullName extracted
+          .\extracted\doculizer-win32-x64\runtime\node.exe .\smoke.mjs "$PWD\extracted\doculizer-win32-x64"
+      # The zip's installer, in Windows PowerShell as users run it, installs the folder beside it without the network.
+      - run: |
+          $plugin = "$HOME\.codex\plugins\doculizer"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File extracted\install.ps1
+          if ($LASTEXITCODE) { throw "install.ps1 exited with $LASTEXITCODE" }
+          $installed = (Get-Content -Raw "$plugin\.codex-plugin\plugin.json" | ConvertFrom-Json).version
+          $built = (Get-Content -Raw extracted\doculizer-win32-x64\.codex-plugin\plugin.json | ConvertFrom-Json).version
+          if ($installed -ne $built) { throw "Installed version $installed, expected $built" }
+          $marketplace = Get-Content -Raw "$HOME\.agents\plugins\marketplace.json" | ConvertFrom-Json
+          if ($marketplace.plugins.name -notcontains 'doculizer') { throw 'marketplace.json does not list doculizer' }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File extracted\install.ps1 -Uninstall
+          if ($LASTEXITCODE) { throw "install.ps1 -Uninstall exited with $LASTEXITCODE" }
+          if (Test-Path $plugin) { throw "$plugin is still there after -Uninstall" }
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [smoke-linux, smoke-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "Doculizer ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

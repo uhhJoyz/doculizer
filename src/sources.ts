@@ -4,8 +4,9 @@
 import { basename, extname, isAbsolute, join } from "node:path";
 import { constants } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rename, stat, writeFile, rm } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { strFromU8, unzipSync } from "fflate";
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream, PDFStream, type PDFObject } from "pdf-lib";
 import type { Config } from "./config.js";
 import { ToolError, type Gate } from "./process.js";
 import type { SavedSource, Store } from "./store.js";
@@ -20,6 +21,7 @@ import { QpdfMissing, WrongPassword, type Encryption, type Permissions, type Qpd
 import { checkLanguage, meanConfidence, OCR_NOTE, ocrDpi, ocrText, type Ocr, type OcrSession, type OcrWord } from "./ocr.js";
 import { contentText, decodeStream, filters, hexDump, name as pdfName, objectStream, pageResources, parseCMap, parseObject, scanObjects, textual, type CMap, type RawObject } from "./raw.js";
 import { PNG } from "pngjs";
+import { jpegFrame } from "./raster.js";
 
 export const SOURCE_KINDS = ["pdf", "docx", "doc", "odt", "rtf", "html", "md", "tex", "txt"] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
@@ -252,6 +254,9 @@ export class SourceService {
     return this.gate.use(async () => {
       const doc = await loadPdf(new Uint8Array(await readFile(join(dir, source.pdf))), this.cfg.pdfjsData);
       const pages: Record<string, unknown>[] = [], ocr = this.ocr.session();
+      // The file as pdf-lib reads it, for images' original data; read once, when an image needs it.
+      let lib: Promise<PDFDocument | null> | undefined;
+      const original = () => lib ??= readFile(join(dir, source.pdf)).then((bytes) => PDFDocument.load(bytes, { updateMetadata: false })).catch(() => null);
       let used = 0, taken = 0, next: string | undefined;
       try {
         for (let p = start.page; p <= to && !next; p++) {
@@ -259,7 +264,7 @@ export class SourceService {
           try {
             const runs = await textRuns(page), chars = charCount(runs);
             const info = { ...pageInfo(page), char_count: chars, has_text_layer: chars > 0, ...chars ? {} : { note: NO_TEXT_LAYER } };
-            const { items, size, finish } = await this.items(mode, page, runs, record, doc, ocr);
+            const { items, size, finish } = await this.items(mode, page, runs, record, doc, ocr, original);
             const first = p === start.page ? start.index : 0, chosen: unknown[] = [];
             used += JSON.stringify(info).length;
             let k = first;
@@ -278,7 +283,7 @@ export class SourceService {
     });
   }
   // One page's content for a mode, as separately countable items.
-  private async items(mode: ReadMode, page: Page, runs: Run[], record: SavedSource, doc: Awaited<ReturnType<typeof loadPdf>>, ocr: OcrSession): Promise<{ items: unknown[]; size: (item: unknown) => number; finish: (chosen: unknown[]) => Promise<Record<string, unknown>> }> {
+  private async items(mode: ReadMode, page: Page, runs: Run[], record: SavedSource, doc: Awaited<ReturnType<typeof loadPdf>>, ocr: OcrSession, original: () => Promise<PDFDocument | null>): Promise<{ items: unknown[]; size: (item: unknown) => number; finish: (chosen: unknown[]) => Promise<Record<string, unknown>> }> {
     const json = (item: unknown) => JSON.stringify(item).length + 1;
     if (mode === "ocr") {
       const { dpi, words } = await this.ocrPage(record, page, ocr);
@@ -311,7 +316,7 @@ export class SourceService {
     if (mode === "images") {
       return { items: graphics.images, size: () => 220, finish: async (chosen) => {
         const images = [];
-        for (const image of chosen as PlacedImage[]) images.push(await this.exportImage(page, image, record, graphics.images.indexOf(image) + 1));
+        for (const image of chosen as PlacedImage[]) images.push(await this.exportImage(page, image, record, graphics.images.indexOf(image) + 1, original));
         return { images };
       } };
     }
@@ -329,13 +334,29 @@ export class SourceService {
     return { items, size: json, finish: async (chosen) => ({ tables: chosen }) };
   }
   // Embedded images go to the image folder, where image blocks and recreations
-  // can use them. The same image read again reuses its file.
-  private async exportImage(page: Page, image: PlacedImage, record: SavedSource, n: number) {
-    const placed = { x: Math.round(image.x * 100) / 100, y: Math.round(image.y * 100) / 100, width: Math.round(image.width * 100) / 100, height: Math.round(image.height * 100) / 100 };
+  // can use them, exactly as the file has them: a JPEG's own data where it shows
+  // as it is, else the decoded pixels as PNG. The same image read again reuses
+  // its file. Each is noted by content: a form's recreation places only these.
+  private async exportImage(page: Page, image: PlacedImage, record: SavedSource, n: number, original: () => Promise<PDFDocument | null>) {
+    const placed = { x: Math.round(image.x * 100) / 100, y: Math.round(image.y * 100) / 100, width: Math.round(image.width * 100) / 100, height: Math.round(image.height * 100) / 100, ...image.field ? { field: true } : {} };
     const decoded = await imagePng(page, image).catch(() => null);
     if (!decoded) return { path: null, ...placed, note: "This image could not be decoded." };
-    const path = await this.saveImage(record, `p${page.pageNumber}-${n}`, ".png", decoded.png);
+    // An image XObject (pdf.js names it); inline images and masks are never JPEG data shown as is.
+    const lib = !image.mask && typeof image.ref === "string" ? await original() : null;
+    const jpeg = lib ? originalJpeg(lib, page.pageNumber - 1, decoded.width, decoded.height) : null, bytes = jpeg ?? decoded.png;
+    const path = await this.saveImage(record, `p${page.pageNumber}-${n}`, jpeg ? ".jpg" : ".png", bytes);
+    const exported = join(this.store.dir(record.id), "exported");
+    await mkdir(exported, { recursive: true, mode: 0o700 });
+    await writeFile(join(exported, sha256(bytes)), "", { mode: 0o600 });
     return { path, ...placed, pixel_width: decoded.width, pixel_height: decoded.height, ...image.mask ? { mask: true } : {} };
+  }
+  // Whether read_source exported these image bytes from this file.
+  async exported(record: SavedSource, bytes: Buffer): Promise<boolean> {
+    return !!(await stat(join(this.store.dir(record.id), "exported", sha256(bytes))).catch(() => null));
+  }
+  // The opened file's SHA-256 (the user's original, so opening it again gives the same).
+  async digest(record: SavedSource): Promise<string> {
+    return sha256(await readFile(join(this.store.dir(record.id), record.source.file)));
   }
   // An image from a source into the image folder as <file>-<id>-<suffix>; the
   // same bytes again reuse their file, another file of that name is never overwritten.
@@ -438,9 +459,25 @@ export class SourceService {
     };
   }
   // Render pages at the preview resolution into the job's page-N.png cache, all
-  // missing ones in one Typst run. The caller holds a renderer slot.
-  async renderPages(record: SavedSource, pages: number[]) {
-    await renderPdfPages(this.typst, this.store.dir(record.id), record.source.view ?? record.source.pdf, pages, this.cfg.dpi);
+  // missing ones in one Typst run; without fields, a form's printed pages (its
+  // fields dropped) into printed-N.png. Returns the file stem. The caller holds a
+  // renderer slot.
+  async renderPages(record: SavedSource, pages: number[], fields = true): Promise<string> {
+    const printed = !fields && record.source.has_form_fields ? await this.printed(record) : null, stem = printed ? "printed" : "page";
+    await renderPdfPages(this.typst, this.store.dir(record.id), printed ?? record.source.view ?? record.source.pdf, pages, this.cfg.dpi, stem);
+    return stem;
+  }
+  // A form's pages without its fields, made once and kept in the job; null when
+  // there are none to drop.
+  private async printed(record: SavedSource): Promise<string | null> {
+    const dir = this.store.dir(record.id);
+    if (await stat(join(dir, "printed.pdf")).catch(() => null)) return "printed.pdf";
+    const copy = await viewCopy(new Uint8Array(await readFile(join(dir, record.source.pdf))), false);
+    if (!copy) return null;
+    const temp = `printed-${randomUUID()}.pdf`;
+    await writeFile(join(dir, temp), copy, { mode: 0o600 });
+    await rename(join(dir, temp), join(dir, "printed.pdf"));
+    return "printed.pdf";
   }
   // Each page's size as displayed, in points, read once and kept in the job.
   async pageSizes(record: SavedSource): Promise<{ width: number; height: number }[]> {
@@ -624,22 +661,57 @@ export class SourceService {
     return { path: await this.saveImage(record, `obj${n}`, ".png", PNG.sync.write(png)), width, height, format: "png" };
   }
 }
-// Render a PDF's pages at the preview resolution into dir's page-N.png cache,
+// Render a PDF's pages at the preview resolution into dir's <stem>-N.png cache,
 // all missing ones in one Typst run, with dir as its root. The caller holds a
 // renderer slot.
-export async function renderPdfPages(typst: Runner, dir: string, pdf: string, pages: number[], dpi: number) {
+export async function renderPdfPages(typst: Runner, dir: string, pdf: string, pages: number[], dpi: number, stem = "page") {
   const missing: number[] = [];
-  for (const page of new Set(pages)) if (!(await stat(join(dir, `page-${page}.png`)).catch(() => null))) missing.push(page);
+  for (const page of new Set(pages)) if (!(await stat(join(dir, `${stem}-${page}.png`)).catch(() => null))) missing.push(page);
   if (!missing.length) return;
-  const stem = `render-${randomUUID()}`;
-  await writeFile(join(dir, `${stem}.typ`), pagesTypst(pdf, missing), { mode: 0o600 });
+  const run = `render-${randomUUID()}`;
+  await writeFile(join(dir, `${run}.typ`), pagesTypst(pdf, missing), { mode: 0o600 });
   try {
-    await typst(["compile", "--root", dir, "--format", "png", "--ppi", String(dpi), `${stem}.typ`, `${stem}-{p}.png`], dir);
-    for (const [i, page] of missing.entries()) await rename(join(dir, `${stem}-${i + 1}.png`), join(dir, `page-${page}.png`));
+    await typst(["compile", "--root", dir, "--format", "png", "--ppi", String(dpi), `${run}.typ`, `${run}-{p}.png`], dir);
+    for (const [i, page] of missing.entries()) await rename(join(dir, `${run}-${i + 1}.png`), join(dir, `${stem}-${page}.png`));
   } finally {
-    await rm(join(dir, `${stem}.typ`), { force: true });
-    for (let i = 1; i <= missing.length; i++) await rm(join(dir, `${stem}-${i}.png`), { force: true });
+    await rm(join(dir, `${run}.typ`), { force: true });
+    for (let i = 1; i <= missing.length; i++) await rm(join(dir, `${run}-${i}.png`), { force: true });
   }
+}
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+// An image as the file stores it, when that is a JPEG shown as it is: the only
+// image of its pixel size that the page, its form XObjects and its annotations
+// use (or all of them alike), with DCT alone as its filter, 8 bits of gray or
+// RGB, no masks, decode arrays or parameters, and a JPEG frame of that size and
+// as many components. Typst embeds such a file unchanged.
+function originalJpeg(doc: PDFDocument, index: number, width: number, height: number): Buffer | null {
+  const page = doc.getPages()[index], name = PDFName.of, found: PDFRawStream[] = [], seen = new Set<PDFObject>();
+  if (!page) return null;
+  const count = (dict: PDFDict | undefined, key: string) => dict?.lookupMaybe(name(key), PDFNumber)?.asNumber();
+  const visit = (resources: PDFDict | undefined, depth: number) => {
+    for (const value of resources?.lookupMaybe(name("XObject"), PDFDict)?.values() ?? []) {
+      const stream = doc.context.lookup(value);
+      if (!(stream instanceof PDFRawStream) || seen.has(stream)) continue;
+      seen.add(stream);
+      const subtype = stream.dict.lookupMaybe(name("Subtype"), PDFName);
+      if (subtype === name("Image") && count(stream.dict, "Width") === width && count(stream.dict, "Height") === height) found.push(stream);
+      else if (subtype === name("Form") && depth < 8) visit(stream.dict.lookupMaybe(name("Resources"), PDFDict), depth + 1);
+    }
+  };
+  visit(page.node.Resources(), 0);
+  for (const item of page.node.Annots()?.asArray() ?? []) {
+    const annot = doc.context.lookup(item), normal = annot instanceof PDFDict ? doc.context.lookup(annot.lookupMaybe(name("AP"), PDFDict)?.get(name("N"))) : undefined;
+    const states = normal instanceof PDFDict ? normal.values().map((v) => doc.context.lookup(v)) : [normal];
+    for (const s of states) if (s instanceof PDFStream) visit(s.dict.lookupMaybe(name("Resources"), PDFDict), 1);
+  }
+  const image = found[0], data = image && Buffer.from(image.contents);
+  if (!image || !data || found.some((s) => !data.equals(Buffer.from(s.contents)))) return null;
+  const d = image.dict, filter = d.lookup(name("Filter")), filters = filter instanceof PDFArray ? filter.asArray() : [filter];
+  const space = d.lookup(name("ColorSpace")), icc = space instanceof PDFArray && space.lookup(0) === name("ICCBased") ? space.lookup(1) : undefined;
+  const components = space === name("DeviceGray") ? 1 : space === name("DeviceRGB") ? 3 : icc instanceof PDFStream ? count(icc.dict, "N") : undefined, frame = jpegFrame(data);
+  if (filters.length !== 1 || filters[0] !== name("DCTDecode") || count(d, "BitsPerComponent") !== 8 || (components !== 1 && components !== 3)) return null;
+  if (["DecodeParms", "DP", "SMask", "Mask", "Decode", "ImageMask", "SMaskInData"].some((k) => d.has(name(k)))) return null;
+  return frame && frame.width === width && frame.height === height && frame.components === components ? data : null;
 }
 // Typst that renders a PDF's pages as they are, one page each (or just the one,
 // without a page break, for a single preview).

@@ -22,7 +22,7 @@ const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 function harness(options: {
   initial?: unknown; autoRead?: boolean; autoSave?: unknown; referrer?: string; origin?: string;
-  initializeError?: string; initializeResult?: unknown; openai?: { theme?: string; toolOutput?: unknown; callTool?: (name: string, args: unknown) => Promise<unknown> };
+  initializeError?: string; initializeResult?: unknown; openai?: { theme?: string; toolOutput?: unknown; callTool?: (name: string, args: unknown) => Promise<unknown>; sendFollowUpMessage?: (message: unknown) => Promise<unknown> };
 } = {}) {
   const nodes = new Map<string, Element>();
   for (const match of onboardingWidget.matchAll(/\bid="([^"]+)"/g)) nodes.set(match[1]!, new Element());
@@ -56,6 +56,7 @@ function harness(options: {
   return {
     nodes, radios, fields, sent, timers, node, respond, deliver, root,
     calls: () => sent.map((s) => s.message).filter((m) => m.method === "tools/call"),
+    chatMessages: () => sent.map((s) => s.message).filter((m) => m.method === "ui/message"),
     async select(name: string, value: string) { for (const input of radios.filter((input) => input.name === name)) input.checked = input.value === value; await form.emit("change"); },
     async text(value: string) { node("custom-text").value = value; await node("custom-text").emit("input"); },
     submit() { return form.emit("submit", { preventDefault() {} }); },
@@ -85,6 +86,9 @@ test("setup markup has the exact four questions, accessible native choices, and 
   // Unlike a one-line input, a textarea preserves valid saved newlines on reopen.
   assert.match(onboardingWidget, /<textarea id="custom-text"[^>]+maxlength="500"/);
   assert.match(onboardingWidget, /<button id="save" type="button" disabled>Save/);
+  // Save feedback sits right beside the button, not at the top of a scrolling card.
+  assert.match(onboardingWidget, /<div class="actions"><button id="save"[^>]*>Save<\/button><p id="status" role="status"/);
+  assert.ok(onboardingWidget.indexOf('id="error"') > onboardingWidget.indexOf('id="save"'));
   const columns = [...onboardingWidget.matchAll(/<label class="option brightness-choice">([\s\S]*?)<\/label>/g)];
   assert.equal(columns.length, 3);
   columns.forEach((column, index) => {
@@ -124,14 +128,35 @@ test("explicit Save waits for confirmation, prevents duplicates, and restores on
   assert.deepEqual(JSON.parse(JSON.stringify(call.params?.arguments)), { preferences: { version: 1, image_source: "bring_your_own", brightness: "vivid", background: { kind: "custom", custom_text: "<img src=x onerror=alert(1)>" }, output: "pdf" } });
   await h.submit(); assert.equal(h.calls().filter((call) => call.params?.name === "save_preferences").length, 1);
   const authoritative: Preferences = { ...preferences, background: { kind: "custom", custom_text: "<script>literal text</script>" } };
+  assert.equal(h.chatMessages().length, 0);
   h.respond(call.id!, { structuredContent: { ...configured(authoritative), saved: true } }); await saving;
-  assert.equal(h.node("status").textContent, "Preferences saved on this server.");
+  assert.equal(h.node("status").textContent, "Saved on this computer. Doculizer will use these defaults in every chat.");
   assert.equal(h.selected("brightness"), "bright"); assert.equal(h.selected("image_source"), "stock");
   assert.equal(h.selected("output"), "both"); assert.equal(h.node("custom-text").value, "<script>literal text</script>");
-  assert.equal(h.node("preferences-form").attributes["aria-busy"], "false"); assert.equal(h.node("save").disabled, false);
+  // Saved values leave nothing to click: the button says so until the next change.
+  assert.equal(h.node("preferences-form").attributes["aria-busy"], "false");
+  assert.equal(h.node("save").disabled, true); assert.equal(h.node("save").textContent, "Saved");
+  // The saved message lets the waiting agent carry on; custom text stays out of it.
+  const [chat] = h.chatMessages();
+  assert.deepEqual(JSON.parse(JSON.stringify(chat!.params)), { role: "user", content: [{ type: "text", text: "I saved my Doculizer defaults in the setup form: stock photos, bright colors, custom background, PDF and Word." }] });
+  h.respond(chat!.id!, {}); await flush();
+  assert.equal(h.node("status").textContent, "Saved on this computer. Doculizer will use these defaults in every chat.");
+  await h.select("output", "pdf"); assert.equal(h.node("save").disabled, false); assert.equal(h.node("save").textContent, "Save");
   const reopened = harness({ initial: configured(authoritative) }); await flush();
   assert.equal(reopened.selected("background"), "custom"); assert.equal(reopened.node("custom-text").value, authoritative.background.kind === "custom" ? authoritative.background.custom_text : "");
   assert.equal(reopened.selected("output"), "both"); assert.equal(reopened.calls().length, 1);
+  assert.equal(reopened.node("save").disabled, true); assert.equal(reopened.node("save").textContent, "Saved");
+});
+
+test("when the chat message can't be posted, the saved status tells the user to return to the chat", async () => {
+  const h = harness({ autoSave: { structuredContent: { ...configured(), saved: true } } }); await flush(); await fill(h);
+  await h.submit(); await flush();
+  h.respond(h.chatMessages()[0]!.id!, { isError: true }); await flush();
+  assert.equal(h.node("status").textContent, "Saved on this computer. Doculizer will use these defaults in every chat. Return to the chat to continue.");
+  const failed = harness({ autoSave: { structuredContent: { ...configured(), saved: true } } }); await flush(); await fill(failed);
+  await failed.submit(); await flush();
+  failed.respond(failed.chatMessages()[0]!.id!, undefined, "Method not supported"); await flush();
+  assert.match(failed.node("status").textContent, /Return to the chat to continue\.$/); assert.equal(failed.node("error").textContent, "");
 });
 
 test("existing selections reopen without writes; switching from custom omits stale text from a save", async () => {
@@ -139,8 +164,10 @@ test("existing selections reopen without writes; switching from custom omits sta
   const h = harness({ initial: configured(stored), autoSave: { structuredContent: { ...configured(preferences), saved: true } } }); await flush();
   assert.equal(h.selected("brightness"), "bright"); assert.equal(h.selected("background"), "custom");
   assert.equal(h.node("custom-text").value, "Ivory"); assert.equal(h.node("custom-background").hidden, false);
-  assert.equal(h.calls().length, 1);
-  await h.select("background", "white"); await h.submit();
+  assert.equal(h.calls().length, 1); assert.match(h.node("status").textContent, /saved defaults/);
+  assert.equal(h.node("save").disabled, true); assert.equal(h.node("save").textContent, "Saved");
+  await h.submit(); assert.equal(h.calls().length, 1);
+  await h.select("background", "white"); assert.equal(h.node("save").textContent, "Save"); await h.submit();
   const args = h.calls().find((call) => call.params?.name === "save_preferences")!.params?.arguments;
   assert.deepEqual(JSON.parse(JSON.stringify(args)), { preferences });
 });
@@ -152,7 +179,7 @@ test("server save errors keep choices for retry and never claim success", async 
   assert.match(h.node("status").textContent, /Save not confirmed/); assert.equal(h.node("error").textContent, "Storage is read-only");
   assert.equal(h.selected("image_source"), "bring_your_own"); assert.equal(h.node("save").disabled, false);
   const retry = h.submit(); await flush(); h.respond(h.calls().at(-1)!.id!, { structuredContent: { ...configured(), saved: true } }); await retry;
-  assert.equal(h.node("status").textContent, "Preferences saved on this server."); assert.equal(h.node("error").textContent, "");
+  assert.match(h.node("status").textContent, /^Saved on this computer/); assert.equal(h.node("error").textContent, "");
 });
 
 test("timeout and missing save confirmation are visible failures, not successful saves", async () => {
@@ -195,7 +222,7 @@ test("late tool notifications cannot erase unsaved edits, in-flight saves or a c
   const saving = h.submit(); await flush(); h.notification({ structuredContent: empty }); assert.equal(h.selected("output"), "pdf");
   h.respond(h.calls().at(-1)!.id!, { structuredContent: { ...configured(), saved: true } }); await saving;
   h.notification({ structuredContent: empty }); assert.equal(h.selected("output"), "both");
-  assert.equal(h.node("status").textContent, "Preferences saved on this server.");
+  assert.match(h.node("status").textContent, /^Saved on this computer/);
 });
 
 test("a late read failure does not replace state supplied by the host or discard edits", async () => {
@@ -207,13 +234,15 @@ test("a late read failure does not replace state supplied by the host or discard
 });
 
 test("ChatGPT compatibility bridge can read and explicitly save when MCP Apps initialization is unavailable", async () => {
-  const calls: { name: string; args: unknown }[] = [];
+  const calls: { name: string; args: unknown }[] = [], prompts: unknown[] = [];
   const h = harness({ initializeError: "MCP Apps unavailable", openai: { async callTool(name, args) {
-    calls.push({ name, args }); return name === "get_preferences" ? configured() : { structuredContent: { ...configured(), saved: true } };
-  } } }); await flush();
-  assert.equal(h.selected("output"), "both"); assert.equal(h.node("save").disabled, false);
-  await h.submit(); assert.deepEqual(calls.map((call) => call.name), ["get_preferences", "save_preferences"]);
-  assert.equal(h.node("status").textContent, "Preferences saved on this server.");
+    calls.push({ name, args }); return name === "get_preferences" ? configured() : { structuredContent: { ...configured({ ...preferences, output: "word" }), saved: true } };
+  }, async sendFollowUpMessage(message) { prompts.push(message); } } }); await flush();
+  assert.equal(h.selected("output"), "both"); assert.equal(h.node("save").disabled, true);
+  await h.select("output", "word"); assert.equal(h.node("save").disabled, false);
+  await h.submit(); await flush(); assert.deepEqual(calls.map((call) => call.name), ["get_preferences", "save_preferences"]);
+  assert.equal(h.node("status").textContent, "Saved on this computer. Doculizer will use these defaults in every chat.");
+  assert.deepEqual(JSON.parse(JSON.stringify(prompts)), [{ prompt: "I saved my Doculizer defaults in the setup form: stock photos, bright colors, white background, Word." }]);
   const output = harness({ initializeError: "MCP Apps unavailable", openai: { toolOutput: configured(), async callTool() { return { ...configured(), saved: true }; } } }); await flush();
   assert.equal(output.calls().length, 0); assert.equal(output.selected("brightness"), "bright");
   output.globals(empty); assert.equal(output.selected("output"), "both");
@@ -245,7 +274,7 @@ test("host requests with colliding ids cannot prematurely confirm saves; ping an
   assert.equal(h.node("save").textContent, "Saving…"); assert.equal(h.node("error").textContent, "");
   assert.deepEqual(JSON.parse(JSON.stringify(h.sent.at(-1)!.message)), { jsonrpc: "2.0", id, result: {} });
   h.respond(id, { structuredContent: { ...configured(), saved: true } }); await saving;
-  assert.equal(h.node("status").textContent, "Preferences saved on this server.");
+  assert.match(h.node("status").textContent, /^Saved on this computer/);
   h.deliver({ jsonrpc: "2.0", id: 500, method: "ui/resource-teardown", params: {} });
   assert.deepEqual(JSON.parse(JSON.stringify(h.sent.at(-1)!.message)), { jsonrpc: "2.0", id: 500, result: {} });
 });

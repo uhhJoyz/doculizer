@@ -52,11 +52,14 @@ export interface SavedTypst extends Design {
   kind: "typst"; title: string; assets: string[];
   sizes: [width: number, height: number][]; // each page's size in points
   comparison?: Comparison; // the check against source pages, without its images
+  form_source?: string; // a form's recreation that passed the strict form check: the SHA-256 of the form file it recreates
 }
-// A design that is a PDF itself: the user's form, filled (fill_form) or written
-// on (annotate_form), or an opened PDF as it is, unlocked or repaired
-// (use_source_pdf). Its job holds document.pdf, the deliverable, and view.pdf
-// when the PDF has annotations (its fields) whose appearances previews must draw.
+// A design that is a PDF itself: a form's recreation with the form's fields
+// copied in, filled (fill_form) or written on (annotate_form), or an opened PDF
+// as it is, unlocked or repaired (use_source_pdf). Its job holds document.pdf,
+// the deliverable, view.pdf when the PDF has annotations (its fields) whose
+// appearances previews must draw, and for a filled form base.pdf, the
+// recreation with the fields before filling, which revisions fill again.
 export interface SavedPdf extends Design {
   kind: "pdf"; title: string;
   sizes: [width: number, height: number][]; // each page's size in points, as displayed

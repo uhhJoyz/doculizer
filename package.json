@@ -1,9 +1,10 @@
 {
   "name": "doculizer",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "private": true,
   "type": "module",
   "description": "Self-contained ChatGPT Desktop plugin: Typst-first document design and WordCraft DOCX export",
+  "license": "MIT",
   "engines": {
     "node": ">=22.13.0"
   },
@@ -12,6 +13,7 @@
     "test": "tsx --test test/*.test.ts",
     "test:integration": "DOCULIZER_INTEGRATION=1 tsx --test test/integration.test.ts",
     "package": "tsx scripts/package.ts",
+    "release": "tsx scripts/release.ts",
     "smoke": "tsx scripts/smoke.ts",
     "demo": "tsx scripts/demo.ts"
   },

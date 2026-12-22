@@ -241,6 +241,10 @@ test("onboarding tools are read-only until a full explicit save, restore on rest
     for (const name of ["get_preferences", "show_onboarding"]) {
       const reply = await client.callTool({ name, arguments: {} });
       assert.deepEqual(reply.structuredContent, { status: "not_configured", preferences: null });
+      // Only the form's reply tells the agent the form is showing and to wait for it.
+      const texts = (reply.content as { type: string; text: string }[]).map((c) => c.text);
+      assert.equal(texts.length, name === "show_onboarding" ? 2 : 1);
+      if (name === "show_onboarding") assert.match(texts[1]!, /form is now showing.*End your turn.*Don't call show_onboarding again.*no question pop-ups/);
     }
     assert.deepEqual(await readdir(cfg.dataDir), before);
     const resources = await client.listResources();
@@ -279,9 +283,10 @@ test("onboarding tools are read-only until a full explicit save, restore on rest
 
     await writeFile(service.preferences.path, "{broken saved data");
     for (const name of ["get_preferences", "show_onboarding"]) {
-      const corrupt = (await connection.client.callTool({ name, arguments: {} })).structuredContent as Record<string, unknown>;
+      const reply = await connection.client.callTool({ name, arguments: {} }), corrupt = reply.structuredContent as Record<string, unknown>;
       assert.equal(corrupt.status, "error"); assert.equal(corrupt.preferences, null);
       assert.match(String(corrupt.error), /left unchanged/);
+      assert.equal((reply.content as unknown[]).length, 1);
     }
     assert.equal((await connection.client.callTool({ name: "save_preferences", arguments: { preferences } })).isError, true);
     assert.equal(await readFile(service.preferences.path, "utf8"), "{broken saved data");
@@ -388,47 +393,69 @@ test("source tools: schemas, annotations, batches, bounded reads, cached source 
   } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 
-test("form tools: schemas, annotations, a PDF without fields, every box error at once, and refused fills make no design", async () => {
+test("form tools: schemas, annotations, recreations required and checked, a PDF without fields, every box error at once, and refused fills make no design", async () => {
   const cfg = await testConfig(), service = new DocumentService(cfg);
   await service.init();
   const { client, close } = await connect(service);
   try {
     const tools = (await client.listTools()).tools, tool = (name: string) => tools.find((t) => t.name === name)!;
+    assert.match(client.getInstructions()!, /Forms:[\s\S]*first recreate every page in Typst[\s\S]*form: true[\s\S]*exactly as read_source mode images exported them[\s\S]*recreation_key[\s\S]*stays fillable[\s\S]*one more pass against the user's specification/);
+    assert.doesNotMatch(client.getInstructions()!, /never a recreation/);
     assert.deepEqual(tool("check_form_boxes").annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
     for (const name of ["fill_form", "annotate_form"]) {
       assert.deepEqual(tool(name).annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false });
-      assert.deepEqual(Object.keys(tool(name).inputSchema.properties!).filter((k) => /revises|replaces/.test(k)), ["revises", "replaces"]);
-      assert.match(tool(name).description!, /[Nn]ever invent[\s\S]*submit/);
+      assert.deepEqual(Object.keys(tool(name).inputSchema.properties!).filter((k) => /revises|replaces|_key$/.test(k)), ["source_key", "recreation_key", "revises", "replaces"]);
+      assert.match(tool(name).description!, /recreation[\s\S]*read_back[\s\S]*specification[\s\S]*[Nn]ever invent[\s\S]*submit/);
     }
-    assert.deepEqual(tool("fill_form").inputSchema.required?.sort(), ["source_key", "values"]);
+    assert.match(tool("fill_form").description!, /form's own fields are copied into the recreation[\s\S]*stays fillable/);
+    assert.deepEqual(tool("fill_form").inputSchema.required?.sort(), ["values"]);
     assert.deepEqual(tool("check_form_boxes").inputSchema.required?.sort(), ["fields", "source_key"]);
-    assert.deepEqual(tool("annotate_form").inputSchema.required?.sort(), ["fields", "source_key"]);
+    assert.deepEqual(tool("annotate_form").inputSchema.required?.sort(), ["fields"]);
+    const compare = (tool("design_typst").inputSchema.properties!.compare_to as { properties: Record<string, { type?: string; description?: string }> }).properties;
+    assert.equal(compare.form!.type, "boolean"); assert.match(compare.form!.description!, /strict form check[\s\S]*without their fillable fields[\s\S]*recreation_key/);
+    assert.match(tool("design_typst").description!, /form: true[\s\S]*recreation_key/);
     const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
-    const unknown = `${"a".repeat(32)}.${"b".repeat(64)}`, fields = { pages: [{ page_number: 1, pdf_width: 595, pdf_height: 842 }], form_fields: [{ page_number: 1, description: "Name", entry_bounding_box: [100, 100, 300, 120], entry_text: { text: "Ada" } }] };
+    const unknown = `${"a".repeat(32)}.${"b".repeat(64)}`, values = [{ field_id: "a", page: 1, value: "x" }];
+    const fields = { pages: [{ page_number: 1, pdf_width: 595, pdf_height: 842 }], form_fields: [{ page_number: 1, description: "Name", entry_bounding_box: [100, 100, 300, 120], entry_text: { text: "Ada" } }] };
     for (const [name, args, message] of [
-      ["fill_form", { source_key: unknown, values: [{ field_id: "a", page: 1, value: "x" }] }, /Unknown or expired source file/],
+      ["fill_form", { source_key: unknown, recreation_key: unknown, values }, /Unknown or expired source file/],
       ["fill_form", { source_key: unknown, values: [] }, /values/],
+      ["fill_form", { values }, /Pass source_key \(the form PDF\) and recreation_key[\s\S]*compare_to \{ sources: \[\{ source_key \}\], form: true \}/],
+      ["annotate_form", { recreation_key: unknown, fields }, /Pass both source_key/],
       ["annotate_form", { source_key: unknown, fields: { ...fields, pages: [{ page_number: 1, pdf_width: 595, pdf_height: 842, dpi: 72 }] } }, /Unrecognized|dpi/],
       ["check_form_boxes", { source_key: unknown, fields }, /Unknown or expired source file/],
     ] as const) {
       const reply = await call(name, args);
       assert.equal(reply.isError, true, JSON.stringify(args)); assert.match(JSON.stringify(reply.content), message);
     }
-    // A PDF without fields: fill_form says to annotate instead; a bad value list never writes anything.
+    // A PDF without fields, and recreations of it made by hand: only one that passed the form check against this very file is filled.
     const plain = join(cfg.dataDir, "plain.pdf");
     await writeFile(plain, makePdf({ pages: fixturePages() }));
     const key = ((await call("open_source", { files: [{ path: plain }] })).structuredContent as { sources: { source_key: string; fillable_fields?: number }[] }).sources[0]!.source_key;
     const read = (await call("read_source", { source_key: key, mode: "fields" })).structuredContent as Record<string, any>;
     assert.deepEqual(read.form, { fields: 0, fillable: 0, pages: [] }); assert.match(read.note, /form_structure[\s\S]*annotate_form/);
-    const noFields = await call("fill_form", { source_key: key, values: [{ field_id: "a", page: 1, value: "x" }] });
-    assert.match(JSON.stringify(noFields.content), /no fillable fields/);
+    const recreation = async (form_source?: string) => {
+      const { record, documentKey } = await service.store.createTypst("Recreation");
+      await writeFile(join(service.store.dir(record.id), "document.pdf"), makePdf({ pages: fixturePages() }));
+      await service.store.save({ ...record, pages: 3, sizes: [[595, 842], [842, 595], [595, 842]] as [number, number][], ...form_source ? { form_source } : {} });
+      return documentKey;
+    };
+    const [unchecked, other, passed] = [await recreation(), await recreation("0".repeat(64)), await recreation(await service.sources.digest(await service.sources.authorize(key)))];
+    const before = (await readdir(cfg.dataDir)).filter((d) => /^[a-f0-9]{32}$/.test(d)).length;
+    for (const [args, message] of [
+      [{ source_key: key, values }, /Pass both source_key/],
+      [{ source_key: key, recreation_key: unknown, values }, /Unknown or expired document/],
+      [{ source_key: key, recreation_key: unchecked, values }, /not a form recreation that passed the strict form check/],
+      [{ source_key: key, recreation_key: other, values }, /passed the form check against a different file/],
+      [{ source_key: key, recreation_key: passed, values }, /This form has no fillable fields[\s\S]*annotate_form/],
+      [{ values, revises: passed }, /Only a revision or retry of a filled form/],
+    ] as const) assert.match(JSON.stringify((await call("fill_form", args)).content), message, JSON.stringify(args));
     const structure = (await call("read_source", { source_key: key, mode: "form_structure", pages: { from: 1, to: 1 } })).structuredContent as Record<string, any>;
     assert.ok(structure.pages[0].labels.some((l: { text: string }) => l.text === "Fixture"));
     assert.deepEqual(structure.pages[0].row_boundaries, []);
     const boxes = (await call("check_form_boxes", { source_key: key, fields: { ...fields, form_fields: [...fields.form_fields, { page_number: 1, description: "Twin", entry_bounding_box: [200, 110, 250, 130] }] } })).structuredContent as Record<string, any>;
     assert.equal(boxes.valid, false); assert.match(boxes.errors.join("\n"), /overlaps/);
-    const before = (await readdir(cfg.dataDir)).filter((d) => /^[a-f0-9]{32}$/.test(d)).length;
-    const bad = await call("annotate_form", { source_key: key, fields: { ...fields, form_fields: [{ ...fields.form_fields[0], entry_bounding_box: [100, 100, 300, 104] }] } });
+    const bad = await call("annotate_form", { source_key: key, recreation_key: passed, fields: { ...fields, form_fields: [{ ...fields.form_fields[0], entry_bounding_box: [100, 100, 300, 104] }] } });
     assert.match(JSON.stringify(bad.content), /problem\(s\)[\s\S]*too short/);
     assert.equal((await readdir(cfg.dataDir)).filter((d) => /^[a-f0-9]{32}$/.test(d)).length, before, "a refused fill makes no design");
   } finally { await close(); await rm(cfg.dataDir, { recursive: true, force: true }); }

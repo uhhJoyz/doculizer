@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { PNG } from "pngjs";
 import { DocumentService } from "../src/service.js";
 import { BLOCKED_PROXY, offlineEnv } from "../src/process.js";
-import { crop, matchPages, matchPasses, MATCH, rotate } from "../src/raster.js";
+import { crop, FORM_MATCH, matchPages, matchPasses, MATCH, rotate } from "../src/raster.js";
 import { compareDesign, compareSchema, packageImports, typstDesignSchema } from "../src/recreate.js";
 import { makePdf, text } from "./pdf-fixture.js";
 import { testConfig } from "./helpers.js";
@@ -63,6 +63,19 @@ test("the recreation check passes identical and slightly shifted pages and fails
   assert.ok(grey[0] === grey[1] && grey[0]! > 100 && grey[0]! < 255, `matched ink is grey: ${grey}`);
 });
 
+test("the strict form check: a smaller radius and tighter limits fail what the default check lets through", () => {
+  const source = page(), check = (design: PNG, radius: number) => matchPages(source, design, radius);
+  assert.ok(matchPasses(check(page({ dx: 2 }), FORM_MATCH.tolerance), 1, FORM_MATCH), "a 2 px shift is within the form tolerance");
+  const three = check(page({ dx: 3 }), FORM_MATCH.tolerance);
+  assert.ok(matchPasses(check(page({ dx: 3 }), 3)) && !matchPasses(three, 1, FORM_MATCH), "a 3 px shift passes the default check, not the form check");
+  // A dense page missing one small mark: under the default limits, over the form's patch limit.
+  const ink = (dot: boolean) => { const png = page(); for (let y = 150; y < 195; y++) for (let x = 20; x < 280; x++) png.data.set([0, 0, 0, 255], (y * 300 + x) * 4); if (dot) for (let y = 135; y < 140; y++) for (let x = 200; x < 205; x++) png.data.set([0, 0, 0, 255], (y * 300 + x) * 4); return png; };
+  const dot = matchPages(ink(true), ink(false), FORM_MATCH.tolerance);
+  assert.equal(dot.largest, 25);
+  assert.ok(matchPasses(dot) && !matchPasses(dot, 1, FORM_MATCH), JSON.stringify({ ...dot, diff: undefined, patches: undefined }));
+  assert.ok(FORM_MATCH.tolerance < 3 && FORM_MATCH.maxUnmatched < MATCH.maxUnmatched && FORM_MATCH.maxPatch < MATCH.maxPatch);
+});
+
 test("regions let a recreation add a watermark or change an area while the rest is still checked", () => {
   const source = page(), marked = page();
   for (let y = 90; y < 110; y++) for (let x = 100; x < 200; x++) if ((x + y) % 3 === 0) marked.data.set([255, 180, 180, 255], (y * 300 + x) * 4);
@@ -103,8 +116,13 @@ test("Typst design input: package imports, asset names and compare_to are checke
     { ...valid, compare_to: { sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }], pages: [{ page: 1, rotate: 45 }] } },
     { ...valid, compare_to: { sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }], pages: [{ page: 1 }, { page: 1, skip: true }] } },
     { ...valid, compare_to: { sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }], tolerance_px: 7 } },
+    // A form recreation pairs one form's pages in order, with no page options.
+    { ...valid, compare_to: { sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }, { source_key: `${"c".repeat(32)}.${"d".repeat(64)}` }], form: true } },
+    { ...valid, compare_to: { sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}`, pages: [2] }], form: true } },
+    { ...valid, compare_to: { sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }], pages: [{ page: 1, regions: [{ x: 0, y: 0, width: 10, height: 10, allow: "changed" }] }], form: true } },
   ]) assert.equal(typstDesignSchema.safeParse(invalid).success, false, JSON.stringify(invalid).slice(0, 120));
   assert.equal(compareSchema.parse({ sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }] }).tolerance_px, 3);
+  assert.equal(typstDesignSchema.safeParse({ ...valid, compare_to: { sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }], form: true } }).success, true);
 
   const cfg = await testConfig(), service = new DocumentService(cfg);
   await service.init();
@@ -125,7 +143,12 @@ test("Typst design input: package imports, asset names and compare_to are checke
     await assert.rejects(typst({ assets: [{ name: "page.png", path: join(job, "page-1.png") }] }), /internal storage/);
     await assert.rejects(typst({ assets: [{ name: "page.png", path: join(cfg.imageDir, "linked.png") }] }), /internal storage/);
     await assert.rejects(typst({ assets: [{ name: "logo.png", path: join(cfg.imageDir, "logo.png") }], compare_to: { sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }] } }), /Unknown or expired source file/);
-    assert.deepEqual((await readdir(cfg.dataDir)).sort(), ["0".repeat(32), "images", "original.pdf", "photo.jpg"], "no design job was created");
+    // A form recreation places only images read_source exported from that form.
+    const form = await service.store.createSource({ path: "/form.pdf", name: "form.pdf", kind: "pdf", bytes: 1, file: "source.pdf", pdf: "source.pdf", metadata: {} as never, encrypted: false, has_form_fields: false });
+    await writeFile(join(service.store.dir(form.record.id), "source.pdf"), makePdf({ pages: [{ width: 100, height: 100, content: "" }] }));
+    await service.store.save({ ...form.record, pages: 1 });
+    await assert.rejects(typst({ assets: [{ name: "logo.png", path: join(cfg.imageDir, "logo.png") }], compare_to: { sources: [{ source_key: form.sourceKey }], form: true } }), /Asset logo\.png is not an image read_source exported from this form[\s\S]*copied from it exactly/);
+    assert.deepEqual((await readdir(cfg.dataDir)).filter((d) => d !== form.record.id).sort(), ["0".repeat(32), "images", "original.pdf", "photo.jpg"], "no design job was created");
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
 });
 
@@ -160,7 +183,7 @@ test("compare_to pairs design pages with source pages across files, with skip, r
     const sources = [{ record: a.record, dir: dirA, pages: [1, 2] }, { record: b.record, dir: dirB, pages: [1] }];
     const compare = (options: Record<string, unknown>, sizes: [number, number][], chars = sizes.map(() => 100), list = sources) => compareDesign({
       dir: design, sizes, chars, dpi: 144, pdfjsData: cfg.pdfjsData, options: compareSchema.parse({ sources: list.map(() => ({ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` })), ...options }), sources: list,
-      render: async (record, pages) => { rendered.push(pages); },
+      render: async (record, pages) => { rendered.push(pages); return "page"; },
     });
     const { comparison, diffs } = await compare({ pages: [{ page: 2, skip: true }, { page: 3, rotate: 90 }, { page: 4, regions: [{ x: 25, y: 50, width: 50, height: 50, allow: "added" }] }] }, [[150, 100], [150, 100], [100, 150], [100, 150], [150, 100]]);
     assert.deepEqual(rendered, [[1, 2], [1]], "each file's needed pages render in one run");
@@ -194,5 +217,21 @@ test("compare_to pairs design pages with source pages across files, with skip, r
     const huge = await compare({ pages: [{ page: 1, crop: { x: 0, y: 0, width: 150, height: 100 } }] }, [[150, 100]], [100], [{ record: poster.record, dir: service.store.dir(poster.record.id), pages: [1] }]);
     assert.match(huge.comparison.pages[0]!.note!, /4000 x 100 pt, too large to compare/);
     assert.deepEqual(rendered, []);
+
+    // The form check: its own tolerance and limits, against the pages the renderer names (the form without its fields).
+    await writeFile(join(dirA, "printed-1.png"), PNG.sync.write(page({ dx: 2 })));
+    const strict = async (png: PNG, tolerance_px?: number) => {
+      await writeFile(join(design, "page-1.png"), PNG.sync.write(png));
+      return compareDesign({
+        dir: design, sizes: [[150, 100]], chars: [100], dpi: 144, pdfjsData: cfg.pdfjsData, options: compareSchema.parse({ sources: [{ source_key: `${"a".repeat(32)}.${"b".repeat(64)}` }], form: true, ...tolerance_px === undefined ? {} : { tolerance_px } }),
+        sources: [{ record: a.record, dir: dirA, pages: [1] }], render: async () => "printed",
+      });
+    };
+    const form = await strict(page());
+    assert.deepEqual([form.comparison.form, form.comparison.tolerance_px, form.comparison.pass], [true, 2, true], "compared with printed-1.png, 2 px away");
+    assert.equal((await strict(page(), 1)).comparison.tolerance_px, 1, "a smaller tolerance is kept");
+    const shifted = await strict(page({ dx: -1 }));
+    assert.equal(shifted.comparison.pass, false, "3 px from the form's page: fails the form check");
+    assert.equal((await compare({}, [[150, 100]], [100], [{ record: a.record, dir: dirA, pages: [1] }])).comparison.form, undefined);
   } finally { await rm(cfg.dataDir, { recursive: true, force: true }); }
 });

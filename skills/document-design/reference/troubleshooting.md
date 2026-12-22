@@ -53,8 +53,9 @@ Read `comparison.pages`: `missing_pct` (source ink missing), `extra_pct` (ink th
 - `size_match: false`: use the source page's exact `width_pt` and `height_pt`.
 - Text that is a picture: the comparison requires real text (`text_chars`).
 - An intended change (a watermark, an edit): mark its area in `regions` as `added` or `changed`.
+- A form's recreation (`form: true`, the strict check): blue where a field's border, background or value would be means something `read_source` marks `field: true` was drawn: leave it out. Many small differences all over the text mean a different font: the form's own family, or for standard PDF fonts that aren't embedded Nimbus Sans, Nimbus Roman and Nimbus Mono PS. Words drifting by a pixel along their length mean kerning: `#set text(kerning: false)`. `design_typst` refuses images that aren't the form's own exported files.
 
-Stop after five rounds for a part and tell the user which pages still differ and how.
+Stop after five rounds for a part and tell the user which pages still differ and how. A form whose recreation doesn't pass isn't filled: tell the user why ([forms.md](forms.md)).
 
 ## WordCraft conversion failures
 

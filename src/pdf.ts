@@ -138,6 +138,7 @@ export interface FontInfo { bold: boolean; italic: boolean; ascent: number; desc
 export interface Word {
   text: string; x: number; y: number; width: number; height: number; baseline: number; size: number;
   font: string; bold?: true; italic?: true; color: string | null; angle?: number; invisible?: true;
+  field?: true; // drawn by a form field (its value, border or background), not the page
   origin?: [x: number, y: number]; // where a turned word's baseline starts (its box is the turned glyphs' bounds)
   length?: number; // with metrics, for a turned word: from its origin to where its baseline ends
 }
@@ -145,14 +146,16 @@ export interface Shape {
   kind: "line" | "rect" | "path"; x: number; y: number; width: number; height: number;
   x1?: number; y1?: number; x2?: number; y2?: number; d?: string;
   stroke: string | null; fill: string | null; stroke_width?: number; dash?: number[]; even_odd?: true; opacity?: number;
+  field?: true;
 }
-export interface PlacedImage { x: number; y: number; width: number; height: number; ref: unknown; mask: string | null }
+export interface PlacedImage { x: number; y: number; width: number; height: number; ref: unknown; mask: string | null; field?: true }
 export interface Graphics { words: Word[]; shapes: Shape[]; segments: Segment[]; images: PlacedImage[]; fonts: Record<string, FontInfo> }
 // A straight painted edge, the raw material of ruled tables.
 export type Segment = [x1: number, y1: number, x2: number, y2: number];
 interface FontObject { name?: string; loadedName?: string; bold?: boolean; italic?: boolean; black?: boolean; ascent?: number; descent?: number; fontMatrix?: number[]; isSerifFont?: boolean; isMonospace?: boolean }
-interface Glyph { text: string; ox: number; oy: number; ex: number; ey: number; corners: [number, number][]; size: number; font: string; color: string | null; angle: number; invisible: boolean }
+interface Glyph { text: string; ox: number; oy: number; ex: number; ey: number; corners: [number, number][]; size: number; font: string; color: string | null; angle: number; invisible: boolean; field: boolean }
 interface State {
+  field: boolean; // inside a form field's appearance
   ctm: Matrix; fill: string | null; stroke: string | null; lineWidth: number; dash: number[]; fillAlpha: number; strokeAlpha: number;
   font?: FontObject; fontName: string; fontSize: number; direction: number; charSpacing: number; wordSpacing: number; hScale: number; leading: number; rise: number; mode: number;
   tm: Matrix; x: number; y: number; lineX: number; lineY: number;
@@ -163,18 +166,19 @@ const list = (v: unknown): number[] | null => v && typeof v === "object" && "len
 const color = (args: unknown[]) => typeof args[0] === "string" ? args[0] : Array.isArray(args) && args.length >= 3 ? `#${args.slice(0, 3).map((v) => Math.round(Number(v)).toString(16).padStart(2, "0")).join("")}` : null;
 // Interpret the page's operator list the way pdf.js's canvas renderer does,
 // tracking the transform, colors and text state, to place every glyph, painted
-// path and image on the page. metrics adds what laying the page out again needs:
-// turned words' lengths and long paths' data.
+// path and image on the page, marking what form fields draw. metrics adds what
+// laying the page out again needs: turned words' lengths and long paths' data.
 export async function pageGraphics(page: Page, metrics = false): Promise<Graphics> {
   const { OPS } = await pdfjs();
   const vp = viewport(page).transform as Matrix, operators = await page.getOperatorList();
+  const widgets = new Set(operators.fnArray.includes(OPS.beginAnnotation) ? (await page.getAnnotations() as { id: string; subtype: string }[]).filter((a) => a.subtype === "Widget").map((a) => String(a.id)) : []);
   const glyphs: Glyph[] = [], shapes: Shape[] = [], segments: Segment[] = [], images: PlacedImage[] = [], fonts: Record<string, FontInfo> = {};
   const stack: State[] = [];
-  const initial = (ctm: Matrix): State => ({ ctm, fill: "#000000", stroke: "#000000", lineWidth: 1, dash: [], fillAlpha: 1, strokeAlpha: 1, fontName: "", fontSize: 0, direction: 1, charSpacing: 0, wordSpacing: 0, hScale: 1, leading: 0, rise: 0, mode: 0, tm: IDENTITY, x: 0, y: 0, lineX: 0, lineY: 0 });
+  const initial = (ctm: Matrix, field = false): State => ({ field, ctm, fill: "#000000", stroke: "#000000", lineWidth: 1, dash: [], fillAlpha: 1, strokeAlpha: 1, fontName: "", fontSize: 0, direction: 1, charSpacing: 0, wordSpacing: 0, hScale: 1, leading: 0, rise: 0, mode: 0, tm: IDENTITY, x: 0, y: 0, lineX: 0, lineY: 0 });
   let s = initial(IDENTITY);
   const moveText = (x: number, y: number) => { s.x = s.lineX += x; s.y = s.lineY += y; };
   const unitSquare = (m: Matrix) => box([at(m, 0, 0), at(m, 1, 0), at(m, 0, 1), at(m, 1, 1)]);
-  const place = (ref: unknown, mask: boolean, m = mul(s.ctm, vp)) => images.push({ ...unitSquare(m), ref, mask: mask ? s.fill ?? "#000000" : null });
+  const place = (ref: unknown, mask: boolean, m = mul(s.ctm, vp)) => images.push({ ...unitSquare(m), ref, mask: mask ? s.fill ?? "#000000" : null, ...s.field ? { field: true as const } : {} });
   for (let i = 0; i < operators.fnArray.length; i++) {
     const fn = operators.fnArray[i], args = (operators.argsArray[i] ?? []) as unknown[];
     switch (fn) {
@@ -184,7 +188,7 @@ export async function pageGraphics(page: Page, metrics = false): Promise<Graphic
       case OPS.transform: s.ctm = mul(args as number[], s.ctm); break;
       // An annotation's appearance (a filled-in field, a stamp) starts from the
       // page's default state, mapped onto its rectangle: its matrix, then the fit.
-      case OPS.beginAnnotation: stack.push({ ...s }); s = initial(mul(list(args[3]) ?? IDENTITY, list(args[2]) ?? IDENTITY)); break;
+      case OPS.beginAnnotation: stack.push({ ...s }); s = initial(mul(list(args[3]) ?? IDENTITY, list(args[2]) ?? IDENTITY), widgets.has(String(args[0]))); break;
       case OPS.endAnnotation: s = stack.pop() ?? s; break;
       case OPS.setFillRGBColor: s.fill = color(args); break;
       case OPS.setStrokeRGBColor: s.stroke = color(args); break;
@@ -238,7 +242,7 @@ export async function pageGraphics(page: Page, metrics = false): Promise<Graphic
           if (typeof glyph === "number") { x -= glyph * s.fontSize / 1000; continue; }
           const advance = glyph.width * advanceScale, x0 = s.x + x * th, x1 = s.x + (x + advance) * th;
           const [ox, oy] = at(m, x0, s.y + s.rise), [ex, ey] = at(m, x1, s.y + s.rise);
-          glyphs.push({ text: glyph.unicode ?? "", ox, oy, ex, ey, corners: [at(m, x0, low), at(m, x1, low), at(m, x0, high), at(m, x1, high)], size, font: s.fontName, color: glyphColor, angle, invisible });
+          glyphs.push({ text: glyph.unicode ?? "", ox, oy, ex, ey, corners: [at(m, x0, low), at(m, x1, low), at(m, x0, high), at(m, x1, high)], size, font: s.fontName, color: glyphColor, angle, invisible, field: s.field });
           x += advance + ((glyph.isSpace ? s.wordSpacing : 0) + s.charSpacing) * s.direction;
         }
         s.x += x * th;
@@ -258,7 +262,7 @@ export async function pageGraphics(page: Page, metrics = false): Promise<Graphic
         shapes.push({
           ...shape.shape, stroke: stroke ? s.stroke : null, fill: fill ? s.fill : null,
           ...stroke ? { stroke_width: r2(s.lineWidth * scale) } : {}, ...stroke && s.dash.length ? { dash: s.dash.map((v) => r2(v * scale)) } : {},
-          ...[OPS.eoFill, OPS.eoFillStroke, OPS.closeEOFillStroke].includes(paint) ? { even_odd: true as const } : {}, ...alpha < 1 ? { opacity: r2(alpha) } : {},
+          ...[OPS.eoFill, OPS.eoFillStroke, OPS.closeEOFillStroke].includes(paint) ? { even_odd: true as const } : {}, ...alpha < 1 ? { opacity: r2(alpha) } : {}, ...s.field ? { field: true as const } : {},
         });
         segments.push(...shape.segments);
         break;
@@ -266,7 +270,7 @@ export async function pageGraphics(page: Page, metrics = false): Promise<Graphic
       // pdf.js turns a 1x1 stencil mask into this: a filled unit square.
       case OPS.paintSolidColorImageMask: {
         const b = unitSquare(mul(s.ctm, vp));
-        shapes.push({ kind: "rect", x: r2(b.x), y: r2(b.y), width: r2(b.width), height: r2(b.height), stroke: null, fill: s.fill });
+        shapes.push({ kind: "rect", x: r2(b.x), y: r2(b.y), width: r2(b.width), height: r2(b.height), stroke: null, fill: s.fill, ...s.field ? { field: true as const } : {} });
         segments.push([b.x, b.y, b.x + b.width, b.y], [b.x, b.y + b.height, b.x + b.width, b.y + b.height], [b.x, b.y, b.x, b.y + b.height], [b.x + b.width, b.y, b.x + b.width, b.y + b.height]);
         break;
       }
@@ -323,12 +327,12 @@ function words(glyphs: Glyph[], metrics = false): Word[] {
     // Distance from the last glyph's end along and across the baseline; kerning may overlap.
     const a = g.angle * Math.PI / 180, dx = prev ? g.ox - prev.ex : 0, dy = prev ? g.oy - prev.ey : 0;
     const along = dx * Math.cos(a) + dy * Math.sin(a), across = Math.abs(dy * Math.cos(a) - dx * Math.sin(a));
-    if (current && prev && prev.font === g.font && Math.abs(prev.size - g.size) < 0.01 && prev.color === g.color && prev.invisible === g.invisible && Math.abs(prev.angle - g.angle) < 0.5
+    if (current && prev && prev.font === g.font && Math.abs(prev.size - g.size) < 0.01 && prev.color === g.color && prev.invisible === g.invisible && prev.field === g.field && Math.abs(prev.angle - g.angle) < 0.5
       && along > -0.5 * g.size && along < 0.15 * g.size && across < 0.2 * g.size) {
       current.word.text += g.text; current.glyph = g; current.corners.push(...g.corners);
       continue;
     }
-    current = { word: { text: g.text, x: 0, y: 0, width: 0, height: 0, baseline: r2(g.oy), size: r2(g.size), font: g.font, color: g.color, ...Math.abs(g.angle) > 0.5 ? { angle: r2(g.angle), origin: [r2(g.ox), r2(g.oy)] as [number, number] } : {}, ...g.invisible ? { invisible: true as const } : {} }, glyph: g, corners: [...g.corners] };
+    current = { word: { text: g.text, x: 0, y: 0, width: 0, height: 0, baseline: r2(g.oy), size: r2(g.size), font: g.font, color: g.color, ...Math.abs(g.angle) > 0.5 ? { angle: r2(g.angle), origin: [r2(g.ox), r2(g.oy)] as [number, number] } : {}, ...g.invisible ? { invisible: true as const } : {}, ...g.field ? { field: true as const } : {} }, glyph: g, corners: [...g.corners] };
     out.push(current);
   }
   return out.map(({ word, glyph, corners }) => {

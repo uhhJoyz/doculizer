@@ -30,7 +30,7 @@ Call `read_source` with the `source_key`, a `mode` and `pages: { "from": n, "to"
 | `words` | Each word's box, `baseline`, `font`, `size`, `bold`/`italic`, `color`, a turned word's `angle` and `origin` (where its baseline starts), and the fonts' `ascent`/`descent` | Exact positions and styling, rebuilding a page |
 | `vectors` | Lines, rectangles and paths (`d`, SVG path data) with stroke and fill colors, `stroke_width` and `dash` | Rules, boxes, table borders and simple drawings |
 | `tables` | Detected tables: `rows` of cell text, `column_bounds`, `row_bounds`, merged-cell `spans`, `method` | Reusing tables, CSV export |
-| `images` | Embedded images saved as PNG files in `image_folder`: absolute `path`, box, `pixel_width`/`pixel_height` | Reusing pictures and logos |
+| `images` | Embedded images saved in `image_folder` exactly as the file has them (a JPEG's own data where it shows as is, else PNG): absolute `path`, box, `pixel_width`/`pixel_height` | Reusing pictures and logos |
 | `annotations` | Links (`url`, or the `page` they jump to), notes and form fields, with boxes | Keeping links, reading comments |
 | `fields` | A PDF form's fillable fields: `field_id`, `type`, `rect` (PDF coordinates, y up) and `box`, the values each takes, current `value`, `label`, `required`, `read_only` | Filling a form with `fill_form` ([forms.md](forms.md)) |
 | `form_structure` | A form's labels (`x0`, `top`, `x1`, `bottom`), horizontal lines, checkboxes with centers and row boundaries | Placing entries on a form without fields ([forms.md](forms.md)) |
@@ -41,7 +41,7 @@ Positions are PDF points on the page as displayed (its rotation applied): origin
 
 ## Look at the pages
 
-`get_page_preview` takes the `source_key` instead of a `document_key` and renders that page (pages are rendered when first asked for). Form fields, notes, stamps and other annotations are drawn as a PDF viewer shows them, and `words`, `vectors` and `form_structure` include their text and shapes too. Look at a page whenever the text leaves something unclear: charts, figures, signatures, stamps, handwriting, the reading order of a complex layout, or a table the detector may have missed. Zoom with `region` and `scale` as for designs.
+`get_page_preview` takes the `source_key` instead of a `document_key` and renders that page (pages are rendered when first asked for). Form fields, notes, stamps and other annotations are drawn as a PDF viewer shows them, and `words`, `vectors` and `form_structure` include their text and shapes too (what a form field draws is marked `field: true`). Look at a page whenever the text leaves something unclear: charts, figures, signatures, stamps, handwriting, the reading order of a complex layout, or a table the detector may have missed. Zoom with `region` and `scale` as for designs.
 
 **Pages without a text layer.** A page with `has_text_layer: false` (listed in `no_text_layer`, with a `note` when read) is an image: a scan, a photo of a page, or text drawn as outlines. Read its text with mode `ocr`: Doculizer renders the page at 300 DPI and recognizes English text with the bundled Tesseract engine (tesseract.js), returning the page's `text` line by line and each word's box (in points, like `words`), `confidence` (0–100) and `low_confidence` (below 70), plus `ocr.mean_confidence`. OCR results are kept, so reading the page again is quick.
 
@@ -58,7 +58,7 @@ Positions are PDF points on the page as displayed (its rotation applied): origin
 
 ## Images
 
-`images` exports each embedded image as a PNG into `image_folder` and returns its absolute `path`. Reuse one as an `image` block with alt text that describes what it actually shows (look at it in the page preview first; don't copy alt text from the file) and the protocol in [images.md](images.md). A picture the PDF draws with vectors rather than embeds isn't exported: describe it, or redraw it with VectorCraft.
+`images` exports each embedded image into `image_folder` (a JPEG's own data where it shows as is, else the decoded pixels as PNG) and returns its absolute `path`. Reuse one as an `image` block with alt text that describes what it actually shows (look at it in the page preview first; don't copy alt text from the file) and the protocol in [images.md](images.md). A picture the PDF draws with vectors rather than embeds isn't exported: describe it, or redraw it with VectorCraft.
 
 ## Metadata
 
