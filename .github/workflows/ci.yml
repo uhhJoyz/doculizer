@@ -11,8 +11,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check && npm test
-      # Integration tests run from source, which uses installed rather than bundled fonts.
-      - run: sudo apt-get update && sudo apt-get install -y fonts-noto-core
+      # Integration tests run from source, which uses installed rather than bundled fonts;
+      # the Word copy check of WordCraft-converted Markdown passes with DejaVu and Liberation installed.
+      - run: sudo apt-get update && sudo apt-get install -y fonts-noto-core fonts-dejavu-core fonts-liberation
       - run: npm run package -- linux-x64
         env:
           GITHUB_TOKEN: ${{ github.token }}

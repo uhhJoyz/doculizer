@@ -983,6 +983,7 @@ export class DocumentService {
       if (input.document_key) {
         const record = await this.authorize(input.document_key), pages = this.designPages(record), page = input.page ?? 1;
         if (!Number.isInteger(page) || page < 1 || page > record.pages) throw new ToolError(`Page ${page} does not exist: this design has ${record.pages} page(s).`);
+        this.ocr.ready();
         const size = pngSize(await pages.full(page)), crop = input.region ?? { x: 0, y: 0, width: size.width, height: size.height };
         if (crop.x + crop.width > size.width || crop.y + crop.height > size.height) throw new ToolError(`The region must lie within the page image, which is ${size.width}x${size.height} pixels.`);
         // A whole page at 300 DPI; a region sharper, up to the zoom limit.

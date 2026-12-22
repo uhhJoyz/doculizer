@@ -245,6 +245,7 @@ export class SourceService {
     if (from > count) throw new ToolError(`Page ${from} does not exist: this file has ${count} page(s).`);
     if (to - from + 1 > limit) throw new ToolError(`Read at most ${limit} pages per call${mode === "ocr" ? " with OCR" : ""} (pages ${from}-${from + limit - 1}, then the next range).`);
     if (to < from || to > count) throw new ToolError(`pages.to must be between pages.from and ${count}, the file's page count.`);
+    if (mode === "ocr") this.ocr.ready();
     let start = { page: from, index: 0 };
     if (cursor) {
       const [page, index] = cursor.split(":").map(Number);

@@ -19,11 +19,14 @@ export function checkLanguage(language?: string) {
   if (language === undefined || /^\s*(eng|en|english)\s*$/i.test(language)) return;
   throw new ToolError(`OCR reads English only in this version (language "eng"); "${language.slice(0, 40)}" is not bundled. Read text in other languages from zoomed page previews, and say so.`);
 }
+const MISSING_DATA = "OCR's English language data is missing from this installation; reinstall the plugin. Until then read the page from zoomed get_page_preview images.";
 interface TesseractWorker { recognize(image: Buffer, options: object, output: object): Promise<{ data: { blocks: Block[] | null } }>; setParameters(params: Record<string, string>): Promise<unknown>; terminate(): Promise<unknown>; worker?: { on(event: string, fn: (...args: unknown[]) => void): void } }
 interface Block { paragraphs: { lines: { words: { text: string; confidence: number; bbox: { x0: number; y0: number; x1: number; y1: number } }[] }[] }[] }
 
 export class Ocr {
   constructor(private readonly cfg: Config["ocr"], private readonly timeoutMs: number) {}
+  // Before pages are rendered for OCR, so a missing language data file fails before that work.
+  ready() { if (!this.cfg.data) throw new ToolError(MISSING_DATA); }
   session() { return new OcrSession(this.cfg, this.timeoutMs); }
 }
 export class OcrSession {
@@ -31,7 +34,7 @@ export class OcrSession {
   constructor(private readonly cfg: Config["ocr"], private readonly timeoutMs: number) {}
   private start(): Promise<TesseractWorker> {
     const { data, worker: workerPath, core } = this.cfg;
-    if (!data) throw new ToolError("OCR's English language data is missing from this installation; reinstall the plugin. Until then read the page from zoomed get_page_preview images.");
+    if (!data) throw new ToolError(MISSING_DATA);
     return this.worker ??= (async () => {
       const { createWorker, OEM } = await import("tesseract.js");
       // langPath is a local folder: tesseract.js reads eng.traineddata.gz from it and never fetches or caches.
