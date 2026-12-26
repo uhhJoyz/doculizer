@@ -20,12 +20,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run check && npm test
-      - run: npm run package -- linux-x64 && npm run package -- win32-x64
+      - run: (npm run check && npm test) 2>&1 | tee -a job.log
+      - run: (npm run package -- linux-x64 && npm run package -- win32-x64) 2>&1 | tee -a job.log
         env:
           GITHUB_TOKEN: ${{ github.token }}
       # Actions sets GITHUB_REPOSITORY: the installers download releases from this repository.
-      - run: npm run release
+      - run: npm run release 2>&1 | tee -a job.log
       - run: sha256sum -c SHA256SUMS
         working-directory: release
       - uses: actions/upload-artifact@v4
@@ -41,6 +41,8 @@ jobs:
           path: build/smoke.mjs
           retention-days: 7
           if-no-files-found: error
+      - if: failure()
+        run: echo "::error title=build failed::$(tail -n 80 job.log | tail -c 6000 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{ printf "%s%%0A", $0 }')"
 
   # Each smoke job installs from the extracted archive with its installer, as users
   # do: the installer downloads the components from their publishers. It then

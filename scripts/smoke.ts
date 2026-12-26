@@ -15,6 +15,7 @@
 //
 //   <plugin>/runtime/node build/smoke.mjs <plugin>
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -65,7 +66,8 @@ try {
   const families = (options.fonts as { family: string }[]).map((f) => f.family);
   check(["Noto Sans", "Montserrat", "DM Serif Display", "Lora"].every((f) => families.includes(f)) && families.length === 20, `bundled fonts missing; fonts: ${families}`);
   const folders = JSON.parse(text(await call(art, "agent_folders"))) as { write_folder: string };
-  check(resolve(folders.write_folder) === resolve(options.image_folder), `VectorCraft writes ${folders.write_folder}, Doculizer reads ${options.image_folder}`);
+  // The same folder, however spelled: VectorCraft reports it with Windows short (8.3) names expanded.
+  check(realpathSync.native(folders.write_folder) === realpathSync.native(options.image_folder), `VectorCraft writes ${folders.write_folder}, Doculizer reads ${options.image_folder}`);
   step(`design options: ${families.length} bundled fonts available; VectorCraft confined to the image folder`);
 
   await call(art, "command_run", { id: "file.new", params: { width: 400, height: 160 } });

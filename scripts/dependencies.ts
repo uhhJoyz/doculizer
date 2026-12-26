@@ -74,7 +74,7 @@ export function parseLock(text: string): Lock {
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 // Reuse a cached download only while it still matches its expected digest; retry
-// network failures, never a checksum mismatch.
+// network failures after a pause, never a checksum mismatch.
 async function download(cache: string, url: string, expected: string, name = basename(new URL(url).pathname)): Promise<string> {
   const file = join(cache, name);
   try { if (sha256(await readFile(file)) === expected) return file; } catch { /* not cached */ }
@@ -86,6 +86,7 @@ async function download(cache: string, url: string, expected: string, name = bas
       bytes = new Uint8Array(await response.arrayBuffer());
     } catch (error) {
       if (attempt === 3) throw new Error(`Download failed (${(error as Error).message}): ${url}`);
+      await new Promise((resume) => setTimeout(resume, attempt * 5000));
     }
   }
   if (sha256(bytes) !== expected) throw new Error(`Checksum mismatch for ${url}; refusing to use it`);

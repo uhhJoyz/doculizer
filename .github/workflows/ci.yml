@@ -10,18 +10,21 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run check && npm test
+      - run: (npm run check && npm test) 2>&1 | tee -a job.log
       # Integration tests run from source, which uses installed rather than bundled fonts;
       # the Word copy check of WordCraft-converted Markdown passes with DejaVu and Liberation installed.
       - run: sudo apt-get update && sudo apt-get install -y fonts-noto-core fonts-dejavu-core fonts-liberation
-      - run: npm run package -- linux-x64
+      - run: npm run package -- linux-x64 2>&1 | tee -a job.log
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      - run: npm run test:integration
+      - run: npm run test:integration 2>&1 | tee -a job.log
         env:
           TYPST_BIN: build/doculizer-linux-x64/tools/typst
           WORDCRAFT_BIN: build/doculizer-linux-x64/tools/wordcraft-cli
           DOCULIZER_TYPST_PACKAGES: build/doculizer-linux-x64/typst-packages
           QPDF_BIN: build/doculizer-linux-x64/tools/qpdf/bin/qpdf
           DOCULIZER_TESSDATA: build/doculizer-linux-x64/tessdata
-      - run: build/doculizer-linux-x64/runtime/node build/smoke.mjs "$PWD/build/doculizer-linux-x64"
+      - run: build/doculizer-linux-x64/runtime/node build/smoke.mjs "$PWD/build/doculizer-linux-x64" 2>&1 | tee -a job.log
+      # Run logs need a sign-in; the end of the output becomes an annotation anyone can read.
+      - if: failure()
+        run: echo "::error title=test failed::$(tail -n 80 job.log | tail -c 6000 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{ printf "%s%%0A", $0 }')"
