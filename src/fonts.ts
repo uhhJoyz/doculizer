@@ -1,6 +1,6 @@
 // The fonts bundled with Doculizer in fonts/, which Typst reads (--font-path)
 // and editable Word files embed, so a design looks the same in its PDF and its
-// Word file without anything installed on the computer. scripts/package.ts
+// Word file without anything installed on the computer. scripts/dependencies.ts
 // downloads them, pinned by commit and SHA-256. Each is a static TrueType family
 // under the SIL Open Font License with up to four faces (regular, bold, italic,
 // bold italic) that Typst and Word both know by this family name; families Typst

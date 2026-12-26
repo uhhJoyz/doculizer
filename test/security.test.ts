@@ -42,10 +42,10 @@ test("local config uses stable per-user folders, bundled tools and fonts when pr
   assert.deepEqual(plain.ocr, { worker: join(root, "src", "ocr-worker.ts"), core: join(root, "node_modules", "tesseract.js-core"), data: null }, "from source: the worker's TypeScript and the npm core");
   await mkdir(join(root, "tools", "qpdf", "bin"), { recursive: true }); await writeFile(join(root, "tools", "qpdf", "bin", "qpdf.exe"), "");
   await mkdir(join(root, "server")); await writeFile(join(root, "server", "ocr-worker.mjs"), "");
-  await mkdir(join(root, "tesseract")); await writeFile(join(root, "tesseract", "eng.traineddata.gz"), "");
+  await mkdir(join(root, "tesseract")); await mkdir(join(root, "tessdata")); await writeFile(join(root, "tessdata", "eng.traineddata.gz"), "");
   const packaged = config({}, root, "win32");
   assert.equal(packaged.qpdf, join(root, "tools", "qpdf", "bin", "qpdf.exe"));
-  assert.deepEqual(packaged.ocr, { worker: join(root, "server", "ocr-worker.mjs"), core: join(root, "tesseract"), data: join(root, "tesseract") });
+  assert.deepEqual(packaged.ocr, { worker: join(root, "server", "ocr-worker.mjs"), core: join(root, "tesseract"), data: join(root, "tessdata") });
   assert.equal(config({ QPDF_BIN: "./my/qpdf" }, root, "win32").qpdf, resolve("my/qpdf"));
   assert.equal(config({ DOCULIZER_TESSDATA: "./tessdata" }, root, "linux").ocr.data, resolve("tessdata"));
   assert.throws(() => config({ RENDER_DPI: "1000" }, root), /RENDER_DPI/);

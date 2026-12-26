@@ -4,9 +4,13 @@
 #                                 doculizer-win32-x64 folder beside this script.
 #                                 Run elsewhere (or through irm | iex), it downloads
 #                                 the latest release and verifies it against SHA256SUMS.
-#   install.ps1 -Version 0.14.0   Download and install that release.
+#   install.ps1 -Version 0.15.0   Download and install that release.
 #   install.ps1 -Uninstall        Remove the plugin; your settings and files stay.
 #
+# A release zip holds Doculizer's own files. Its third-party components (a Node.js
+# runtime, Typst, WordCraft, VectorCraft, qpdf, the Visual C++ runtime, fonts and
+# OCR data) are downloaded from their publishers, each verified by the SHA-256
+# that the zip's dependencies.txt or its scripts\install-dependencies.mjs pins.
 # The plugin goes to %USERPROFILE%\.codex\plugins\doculizer and is listed in the
 # personal marketplace %USERPROFILE%\.agents\plugins\marketplace.json (other entries
 # are kept; the previous file is saved as marketplace.json.bak), then registered
@@ -126,6 +130,7 @@ console.log(status + '\n' + market.name + '\n' + label);
   }
 
   function Save-Url([string]$Url, [string]$File) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     Write-Host "Downloading $Url"
     try { Invoke-WebRequest -Uri $Url -OutFile $File -UseBasicParsing }
     catch { throw "Could not download ${Url}: $($_.Exception.Message)" }
@@ -133,7 +138,6 @@ console.log(status + '\n' + market.name + '\n' + label);
 
   # Download the release zip named in SHA256SUMS, verify it and unpack it in $Work.
   function Get-Release([string]$Work) {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $sumsUrl = if ($Version) { "$Releases/download/v$Version/SHA256SUMS" } else { "$Releases/latest/download/SHA256SUMS" }
     $sums = Join-Path $Work 'SHA256SUMS'
     Save-Url $sumsUrl $sums
@@ -154,6 +158,40 @@ console.log(status + '\n' + market.name + '\n' + label);
     $src = Join-Path $Work "doculizer-$Target"
     if (-not (Test-Path -LiteralPath (Join-Path $src '.codex-plugin\plugin.json'))) { throw "$asset does not contain doculizer-$Target." }
     return $src
+  }
+
+  # Download the Node.js runtime $Src\dependencies.txt pins, verify it and unpack
+  # only its executable into $Work, to run the plugin's dependency installer.
+  function Get-BootstrapNode([string]$Src, [string]$Work) {
+    $pattern = '^node ([0-9a-f]{64}) (\S+/(node-v[0-9A-Za-z.+-]+-win-x64)\.zip)$'
+    $pin = @([IO.File]::ReadAllLines((Join-Path $Src 'dependencies.txt')) | ForEach-Object { [regex]::Match($_.Trim(), $pattern) } | Where-Object { $_.Success })
+    if ($pin.Count -ne 1) { throw "$Src\dependencies.txt pins no Node.js runtime for $Target." }
+    $name = $pin[0].Groups[3].Value
+    $downloads = Join-Path $Work 'downloads'
+    $null = New-Item -ItemType Directory -Force -Path $downloads
+    $zip = Join-Path $downloads "$name.zip"
+    Save-Url $pin[0].Groups[2].Value $zip
+    $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $pin[0].Groups[1].Value) { throw "Checksum mismatch for $name.zip (expected $($pin[0].Groups[1].Value), got $actual). Nothing was installed." }
+    Write-Host "Verified $name.zip (SHA-256)"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $node = Join-Path $Work 'bootstrap\node.exe'
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path $node)
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+      $entry = $archive.GetEntry("$name/node.exe")
+      if (-not $entry) { throw "$name.zip holds no node.exe." }
+      [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $node)
+    } finally { $archive.Dispose() }
+    return $node
+  }
+
+  # Run the plugin's dependency installer on the staged copy, showing its progress.
+  function Install-Components([string]$Node, [string]$Plugin) {
+    Write-Host "Downloading Doculizer's components from their publishers"
+    $ErrorActionPreference = 'Continue'
+    & $Node --use-system-ca (Join-Path $Plugin 'scripts\install-dependencies.mjs') $Plugin (Join-Path $state.Work 'downloads') 2>&1 | ConvertTo-Line | ForEach-Object { Write-Host "  $_" }
+    if ($LASTEXITCODE -ne 0) { throw "Downloading Doculizer's components failed (see above); nothing was changed." }
   }
 
   function New-Work {
@@ -194,20 +232,26 @@ console.log(status + '\n' + market.name + '\n' + label);
     }
     $newVersion = Get-PluginVersion $src
     if ($null -eq $newVersion) { throw "$src is not a Doculizer plugin folder." }
+    # A release zip lacks the components; a folder built with npm run package has them.
     $node = Join-Path $src 'runtime\node.exe'
-    if (-not (Test-Path -LiteralPath $node)) { throw "$node is missing. Extract the whole zip, then run the installer again." }
+    if (-not (Test-Path -LiteralPath $node)) {
+      if (-not (Test-Path -LiteralPath (Join-Path $src 'dependencies.txt'))) { throw "$src has neither runtime\node.exe nor dependencies.txt. Extract the whole zip, then run the installer again." }
+      if (-not $state.Work) { New-Work }
+      $node = Get-BootstrapNode $src $state.Work
+    }
     if ((Test-Path -LiteralPath $Dest) -and $null -eq (Get-PluginVersion $Dest)) {
       throw "$Dest exists but is not a Doculizer plugin folder. Move it away and run the installer again; nothing was changed."
     }
     $null = Invoke-Helper $node 'check'
 
     # Stage a full copy beside the target, then swap it in, so a failure never leaves a partial plugin.
-    if (-not $state.Work) {
-      New-Work
-      $log = robocopy $src (Join-Path $state.Work "doculizer-$Target") /E /R:2 /W:1 /NP /NFL /NDL /NJH /NJS
+    if (-not $state.Work) { New-Work }
+    $staged = Join-Path $state.Work "doculizer-$Target"
+    if ($src -ne $staged) {
+      $log = robocopy $src $staged /E /R:2 /W:1 /NP /NFL /NDL /NJH /NJS
       if ($LASTEXITCODE -ge 8) { throw "Copying the plugin failed; nothing was changed.`n$($log -join "`n")" }
     }
-    $staged = Join-Path $state.Work "doculizer-$Target"
+    if (-not (Test-Path -LiteralPath (Join-Path $staged 'runtime\node.exe'))) { Install-Components $node $staged }
     # Files extracted from a downloaded zip carry the mark of the web; installed files should not.
     Get-ChildItem -LiteralPath $staged -Recurse -File -Force | Unblock-File
     if (Test-Path -LiteralPath $Dest) { Move-Folder $Dest (Join-Path $state.Work 'previous') }

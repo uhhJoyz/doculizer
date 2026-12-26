@@ -42,6 +42,10 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  # Each smoke job installs from the extracted archive with its installer, as users
+  # do: the installer downloads the components from their publishers. It then
+  # smoke-tests the installed plugin and uninstalls it. Output goes to job.log too,
+  # whose end becomes an annotation when a step fails (run logs need a sign-in).
   smoke-linux:
     needs: build
     runs-on: ubuntu-24.04
@@ -57,7 +61,15 @@ jobs:
       - run: |
           mkdir extracted
           tar -xzf release/doculizer-*-linux-x64.tar.gz -C extracted
-          extracted/doculizer-linux-x64/runtime/node smoke.mjs "$PWD/extracted/doculizer-linux-x64"
+          sh extracted/install.sh 2>&1 | tee -a job.log
+      - run: |
+          plugin="$HOME/.codex/plugins/doculizer"
+          "$plugin/runtime/node" smoke.mjs "$plugin" 2>&1 | tee -a job.log
+      - run: |
+          sh extracted/install.sh --uninstall 2>&1 | tee -a job.log
+          test ! -e "$HOME/.codex/plugins/doculizer"
+      - if: failure()
+        run: echo "::error title=smoke-linux failed::$(tail -n 80 job.log | tail -c 6000 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{ printf "%s%%0A", $0 }')"
 
   smoke-windows:
     needs: build
@@ -74,23 +86,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: smoke
+      # The zip's installer, in Windows PowerShell as users run it.
       - run: |
           $ProgressPreference = 'SilentlyContinue'
           Expand-Archive (Get-Item release\doculizer-*-win32-x64.zip).FullName extracted
-          .\extracted\doculizer-win32-x64\runtime\node.exe .\smoke.mjs "$PWD\extracted\doculizer-win32-x64"
-      # The zip's installer, in Windows PowerShell as users run it, installs the folder beside it without the network.
-      - run: |
-          $plugin = "$HOME\.codex\plugins\doculizer"
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File extracted\install.ps1
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File extracted\install.ps1 2>&1 | Tee-Object -FilePath job.log -Append
           if ($LASTEXITCODE) { throw "install.ps1 exited with $LASTEXITCODE" }
-          $installed = (Get-Content -Raw "$plugin\.codex-plugin\plugin.json" | ConvertFrom-Json).version
+          $installed = (Get-Content -Raw "$HOME\.codex\plugins\doculizer\.codex-plugin\plugin.json" | ConvertFrom-Json).version
           $built = (Get-Content -Raw extracted\doculizer-win32-x64\.codex-plugin\plugin.json | ConvertFrom-Json).version
           if ($installed -ne $built) { throw "Installed version $installed, expected $built" }
           $marketplace = Get-Content -Raw "$HOME\.agents\plugins\marketplace.json" | ConvertFrom-Json
           if ($marketplace.plugins.name -notcontains 'doculizer') { throw 'marketplace.json does not list doculizer' }
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File extracted\install.ps1 -Uninstall
+      - run: |
+          $plugin = "$HOME\.codex\plugins\doculizer"
+          & "$plugin\runtime\node.exe" .\smoke.mjs $plugin 2>&1 | Tee-Object -FilePath job.log -Append
+          if ($LASTEXITCODE) { throw "The smoke test exited with $LASTEXITCODE" }
+      - run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File extracted\install.ps1 -Uninstall 2>&1 | Tee-Object -FilePath job.log -Append
           if ($LASTEXITCODE) { throw "install.ps1 -Uninstall exited with $LASTEXITCODE" }
-          if (Test-Path $plugin) { throw "$plugin is still there after -Uninstall" }
+          if (Test-Path "$HOME\.codex\plugins\doculizer") { throw 'The plugin folder is still there after -Uninstall' }
+      - if: failure()
+        shell: bash
+        run: echo "::error title=smoke-windows failed::$(tail -n 80 job.log | tail -c 6000 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{ printf "%s%%0A", $0 }')"
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'

@@ -5,9 +5,13 @@
 #                                  doculizer-linux-x64 folder beside this script.
 #                                  Run elsewhere (or piped into sh), it downloads the
 #                                  latest release and verifies it against SHA256SUMS.
-#   sh install.sh --version 0.14.0 Download and install that release.
+#   sh install.sh --version 0.15.0 Download and install that release.
 #   sh install.sh --uninstall      Remove the plugin; your settings and files stay.
 #
+# A release archive holds Doculizer's own files. Its third-party components (a
+# Node.js runtime, Typst, WordCraft, VectorCraft, qpdf, fonts and OCR data) are
+# downloaded from their publishers, each verified by the SHA-256 that the
+# archive's dependencies.txt or its scripts/install-dependencies.mjs pins.
 # The plugin goes to ~/.codex/plugins/doculizer and is listed in the personal
 # marketplace ~/.agents/plugins/marketplace.json (other entries are kept; the
 # previous file is saved as marketplace.json.bak), then registered with
@@ -81,7 +85,8 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 usage() {
   say "Usage: sh install.sh [--version X.Y.Z] [--uninstall]"
   say "Installs Doculizer for Codex from the doculizer-$TARGET folder beside this"
-  say "script, or downloads the latest (or the given) release from GitHub."
+  say "script, or downloads the latest (or the given) release from GitHub, then"
+  say "downloads its components (Node.js, Typst, WordCraft, VectorCraft, qpdf, fonts)."
 }
 
 fetch() {
@@ -120,6 +125,26 @@ download() {
   [ -f "$src/.codex-plugin/plugin.json" ] || die "$asset does not contain doculizer-$TARGET."
 }
 
+# Download the Node.js runtime $src/dependencies.txt pins, verify it and unpack
+# only its executable into $work, to run the plugin's dependency installer.
+bootstrap_node() {
+  line=$(awk '$1 == "node" { print $2, $3 }' "$src/dependencies.txt")
+  expected=${line%% *} url=${line#* } name=${line##*/}
+  case $expected:$name in
+    *[!0-9a-f]*:*|:*) die "$src/dependencies.txt pins no Node.js runtime." ;;
+    *:node-v*-"$TARGET".tar.xz) ;;
+    *) die "$src/dependencies.txt pins no Node.js runtime for $TARGET." ;;
+  esac
+  mkdir -p "$work/downloads" "$work/bootstrap"
+  say "Downloading $url"
+  fetch "$url" "$work/downloads/$name" || die "Could not download $url"
+  actual=$(sha256sum "$work/downloads/$name" | cut -d ' ' -f 1)
+  [ "$actual" = "$expected" ] || die "Checksum mismatch for $name (expected $expected, got $actual). Nothing was installed."
+  say "Verified $name (SHA-256)"
+  tar -xJf "$work/downloads/$name" -C "$work/bootstrap" "${name%.tar.xz}/bin/node" || die "Could not unpack $name (tar needs xz)."
+  node=$work/bootstrap/${name%.tar.xz}/bin/node
+}
+
 # Run `codex plugin <add|remove> doculizer@<marketplace>`; fails when Codex is missing.
 register() {
   codex=$(command -v codex 2>/dev/null) || { say "The Codex CLI (codex) is not on PATH."; return 1; }
@@ -150,8 +175,14 @@ install_plugin() {
     new_work
     download
   fi
+  # A release archive lacks the components; a folder built with npm run package has them.
   node=$src/runtime/node
-  [ -x "$node" ] || die "$node is missing or not executable. Unpack the archive with tar -xzf and run install.sh again."
+  if [ ! -e "$node" ] && [ ! -L "$node" ]; then
+    [ -f "$src/dependencies.txt" ] || die "$src has neither runtime/node nor dependencies.txt. Unpack the whole archive with tar -xzf and run install.sh again."
+    [ -n "$work" ] || new_work
+    bootstrap_node
+  fi
+  [ -x "$node" ] || die "$node is not executable. Unpack the archive with tar -xzf and run install.sh again."
   "$node" -e '' || die "Doculizer's bundled Node.js does not run on this system (see the message above); nothing was changed."
   new_version=$("$node" -e "$HELPER_JS" version "$src") || exit 1
   if [ -e "$DEST" ] || [ -L "$DEST" ]; then
@@ -161,13 +192,19 @@ install_plugin() {
   "$node" -e "$HELPER_JS" check "$MARKET" >/dev/null || exit 1
 
   # Stage a full copy beside the target, then swap it in, so a failure never leaves a partial plugin.
-  if [ -z "$work" ]; then
-    new_work
-    mkdir "$work/doculizer-$TARGET"
-    cp -R "$src/." "$work/doculizer-$TARGET/" || die "Copying the plugin failed; nothing was changed."
+  [ -n "$work" ] || new_work
+  staged=$work/doculizer-$TARGET
+  if [ "$src" != "$staged" ]; then
+    mkdir "$staged"
+    cp -R "$src/." "$staged/" || die "Copying the plugin failed; nothing was changed."
+  fi
+  if [ ! -e "$staged/runtime/node" ] && [ ! -L "$staged/runtime/node" ]; then
+    say "Downloading Doculizer's components from their publishers"
+    NODE_USE_ENV_PROXY=1 "$node" --use-system-ca "$staged/scripts/install-dependencies.mjs" "$staged" "$work/downloads" </dev/null \
+      || die "Downloading Doculizer's components failed (see above); nothing was changed."
   fi
   if [ -e "$DEST" ] || [ -L "$DEST" ]; then mv "$DEST" "$work/previous"; fi
-  mv "$work/doculizer-$TARGET" "$DEST"
+  mv "$staged" "$DEST"
   say "Installed Doculizer $new_version in $DEST"
 
   out=$("$DEST/runtime/node" -e "$HELPER_JS" add "$MARKET") || exit 1

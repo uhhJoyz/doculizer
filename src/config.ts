@@ -36,11 +36,11 @@ export function config(env: NodeJS.ProcessEnv = process.env, root = packageRoot,
     return existsSync(bundled) ? bundled : name;
   };
   const fonts = join(root, "fonts"), packages = join(root, "typst-packages"), dataDir = resolve(env.DATA_DIR || defaultDataDir(env, platform, home));
-  // The package holds the OCR worker bundled beside the server and tesseract/
-  // (wasm core and English data); from source, the npm packages and the worker's
-  // TypeScript, with the data from DOCULIZER_TESSDATA.
+  // The package holds the OCR worker bundled beside the server, its wasm core in
+  // tesseract/ and the English data in tessdata/; from source, the npm packages and
+  // the worker's TypeScript, with the data from DOCULIZER_TESSDATA.
   const tesseract = join(root, "tesseract"), packaged = existsSync(join(root, "server", "ocr-worker.mjs"));
-  const tessdata = env.DOCULIZER_TESSDATA ? resolve(env.DOCULIZER_TESSDATA) : existsSync(join(tesseract, "eng.traineddata.gz")) ? tesseract : null;
+  const tessdata = env.DOCULIZER_TESSDATA ? resolve(env.DOCULIZER_TESSDATA) : existsSync(join(root, "tessdata", "eng.traineddata.gz")) ? join(root, "tessdata") : null;
   return {
     // VectorCraft may read and write only the image folder; documents may place images from anywhere.
     dataDir, imageDir: join(dataDir, "images"),

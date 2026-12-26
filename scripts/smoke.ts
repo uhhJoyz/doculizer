@@ -54,7 +54,7 @@ try {
   const tools = (await docs.listTools()).tools.map((t) => t.name).sort(), artTools = (await art.listTools()).tools.map((t) => t.name);
   check(tools.length === 25 && ["save_files", "get_page_preview", "open_source", "read_source", "save_tables", "design_typst", "check_user_edits", "fill_form", "check_form_boxes", "annotate_form", "protect_pdf", "optimize_pdf", "check_pdf", "read_source_bytes", "use_source_pdf", "check_lettering"].every((t) => tools.includes(t)), `unexpected tools: ${tools}`);
   for (const dir of ["standard_fonts", "cmaps", "wasm", "iccs"]) check((await stat(join(plugin, "pdfjs", dir))).isDirectory(), `pdf.js data ${dir} missing`);
-  for (const file of ["eng.traineddata.gz", "tesseract-core-simd-lstm.wasm", "tesseract-core-lstm.wasm"]) check((await stat(join(plugin, "tesseract", file))).isFile(), `OCR data ${file} missing`);
+  for (const file of ["tessdata/eng.traineddata.gz", "tesseract/tesseract-core-simd-lstm.wasm", "tesseract/tesseract-core-lstm.wasm"]) check((await stat(join(plugin, file))).isFile(), `OCR data ${file} missing`);
   check((await stat(join(plugin, "server", "ocr-worker.mjs"))).isFile(), "OCR worker missing");
   check((await readFile(join(plugin, "LICENSE"), "utf8")).startsWith("MIT License"), "Doculizer's LICENSE missing");
   for (const file of ["images.md", "typography-and-style.md", "color-vocabulary.md", "word-exports.md", "source-documents.md", "recreate-in-typst.md", "user-edits.md", "forms.md", "security-and-repair.md", "troubleshooting.md"]) check((await stat(join(plugin, "skills", "document-design", "reference", file))).isFile(), `skill reference ${file} missing`);

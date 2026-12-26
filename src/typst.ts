@@ -4,7 +4,7 @@ import { dimensions, headingFonts, invertedColors, RADIUS, resolvePalette, spans
 // User text is ALWAYS a quoted string, never Typst markup or code.
 export const quote = (s: string) => JSON.stringify(s).replace(/\u2028/g, "\\u{2028}").replace(/\u2029/g, "\\u{2029}");
 // Text wrap uses meander, vendored into the bundled package directory under a
-// private namespace that Typst never tries to download (see scripts/package.ts).
+// private namespace that Typst never tries to download (see scripts/dependencies.ts).
 export const MEANDER = "@doculizer/meander:0.4.6";
 // Paragraph spacing, which also separates the items of a list.
 const PAR_SPACING = 8;

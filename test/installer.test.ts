@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { formatLock, parseLock, type Lock } from "../scripts/dependencies.js";
 
 // installer/install.sh runs a plugin's bundled runtime/node; the fake plugins here
 // link it to this test's Node. A fake codex on PATH records the registrations.
@@ -53,6 +54,17 @@ test("each installer names the release repository once, for the release step to 
     assert.equal((await readFile(join("installer", file), "utf8")).split("OWNER/REPO").length, 2, file);
   }
   assert.match(await readFile(join("installer", "install.cmd"), "utf8"), /^@echo off\r\n(?:[^\n]*\r\n)+$/, "install.cmd uses CRLF line endings");
+});
+
+test("dependencies.txt round-trips and refuses malformed or missing pins", () => {
+  const lock = Object.fromEntries(["node", "typst", "wordcraft", "vectorcraft", "qpdf"].map((name, i) => [name, { sha256: String(i).repeat(64), url: `https://example.com/${name}.zip` }])) as Lock;
+  const text = formatLock(lock);
+  assert.deepEqual(parseLock(text), lock);
+  assert.deepEqual(parseLock(text.replaceAll("\n", "\r\n")), lock, "CRLF from a Windows checkout");
+  assert.throws(() => parseLock(text.replace(/^qpdf .*\n/m, "")), /pins no qpdf/);
+  for (const bad of [text.replace("https://example.com/typst", "http://example.com/typst"), text.replace("node 0", "node X"), text.replace("typst.zip", "typst.zip extra"), `${text}other ${"5".repeat(64)} https://example.com/x\n`]) {
+    assert.throws(() => parseLock(bad), /malformed line/);
+  }
 });
 
 test("install.sh installs the folder beside it, merges the marketplace, refuses bad states and uninstalls", { skip: !linuxX64 && "needs Linux x64" }, async () => {
@@ -116,6 +128,63 @@ test("install.sh leaves a folder that is not Doculizer alone", { skip: !linuxX64
   assert.deepEqual(await readdir(dest), [".codex-plugin"]);
 });
 
+// Serve a folder over HTTP for the length of fn.
+async function serve(site: string, fn: (base: string) => Promise<void>) {
+  const server = createServer((req, res) => {
+    const file = join(site, decodeURIComponent(new URL(req.url!, "http://x").pathname));
+    stat(file).then((s) => { if (!s.isFile()) throw new Error(); res.writeHead(200); createReadStream(file).pipe(res); }).catch(() => { res.writeHead(404); res.end(); });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try { await fn(`http://127.0.0.1:${(server.address() as AddressInfo).port}`); } finally { server.close(); }
+}
+const tar = (args: string[]) => new Promise<void>((resolve, reject) => execFile("tar", args, (e) => (e ? reject(e) : resolve())));
+const sha256 = async (file: string) => createHash("sha256").update(await readFile(file)).digest("hex");
+
+test("install.sh fetches the Node.js runtime dependencies.txt pins and runs the plugin's dependency step", { skip: !linuxX64 && "needs Linux x64" }, async () => {
+  const { dir, env, home, dest } = await setup();
+  // A Node.js archive whose bin/node is this test's Node; the dependency step installs
+  // it as runtime/node and records its arguments and the download folder's contents.
+  const site = join(dir, "site"), top = "node-v9.9.9-linux-x64";
+  await mkdir(join(dir, "node", top, "bin"), { recursive: true });
+  await symlink(process.execPath, join(dir, "node", top, "bin/node"));
+  await mkdir(site);
+  await tar(["-cJf", join(site, `${top}.tar.xz`), "-C", join(dir, "node"), top]);
+  const digest = await sha256(join(site, `${top}.tar.xz`));
+  const step = `import { readdirSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";\nconst [plugin, downloads] = process.argv.slice(2);\nmkdirSync(plugin + "/runtime");\nsymlinkSync(process.execPath, plugin + "/runtime/node");\nwriteFileSync(process.env.HOME + "/step", JSON.stringify({ plugin, downloads: readdirSync(downloads), flags: process.execArgv }));\n`;
+  async function slim(root: string, version: string, pinned: string) {
+    const plugin = join(root, "doculizer-linux-x64");
+    await mkdir(join(plugin, ".codex-plugin"), { recursive: true });
+    await mkdir(join(plugin, "scripts"));
+    await writeFile(join(plugin, ".codex-plugin/plugin.json"), JSON.stringify({ name: "doculizer", version }));
+    await writeFile(join(plugin, "scripts/install-dependencies.mjs"), step);
+    await cp(installer, join(root, "install.sh"));
+    return { plugin, script: join(root, "install.sh"), pin: (base: string) => writeFile(join(plugin, "dependencies.txt"), `# comment\nnode ${pinned} ${base}/${top}.tar.xz\ntypst ${"2".repeat(64)} https://example.invalid/typst.tar.xz\n`) };
+  }
+  await serve(site, async (base) => {
+    const bad = await slim(join(dir, "bad"), "3.0.0", "1".repeat(64));
+    await bad.pin(base);
+    let result = await sh(bad.script, [], env);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, new RegExp(`Checksum mismatch for ${top}\\.tar\\.xz`));
+    await assert.rejects(stat(dest));
+    await assert.rejects(stat(join(bad.plugin, "runtime")), "the extracted folder is left as it was");
+
+    const good = await slim(join(dir, "good"), "3.0.0", digest);
+    await good.pin(base);
+    result = await sh(good.script, [], env);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Downloading Doculizer's components/);
+    assert.equal(await installedVersion(dest), "3.0.0");
+    assert.equal((await stat(join(dest, "runtime/node"))).isFile(), true);
+    const ran = await json(join(home, "step"));
+    assert.deepEqual(ran.downloads, [`${top}.tar.xz`], "the verified runtime archive is handed on, not downloaded again");
+    assert.deepEqual(ran.flags, ["--use-system-ca"]);
+    assert.notEqual(ran.plugin, good.plugin, "components go into the staged copy");
+    await assert.rejects(stat(join(good.plugin, "runtime")));
+    assert.deepEqual(await readdir(join(home, ".codex/plugins")), ["doculizer"], "no staging folder left behind");
+  });
+});
+
 test("install.sh downloads the archive SHA256SUMS names and refuses a checksum mismatch", { skip: !linuxX64 && "needs Linux x64" }, async () => {
   const { dir, env, dest } = await setup();
   const site = join(dir, "site"), archive = "doculizer-2.0.0-linux-x64.tar.gz";
@@ -123,21 +192,15 @@ test("install.sh downloads the archive SHA256SUMS names and refuses a checksum m
   await mkdir(join(site, "download/v2.0.0"), { recursive: true });
   await mkdir(join(site, "download/v2.0.1"), { recursive: true });
   await mkdir(join(site, "latest/download"), { recursive: true });
-  await new Promise<void>((resolve, reject) => execFile("tar", ["-czf", join(site, "download/v2.0.0", archive), "-C", join(dir, "root"), "doculizer-linux-x64", "install.sh"], (e) => (e ? reject(e) : resolve())));
-  const digest = createHash("sha256").update(await readFile(join(site, "download/v2.0.0", archive))).digest("hex");
+  await tar(["-czf", join(site, "download/v2.0.0", archive), "-C", join(dir, "root"), "doculizer-linux-x64", "install.sh"]);
+  const digest = await sha256(join(site, "download/v2.0.0", archive));
   await writeFile(join(site, "latest/download/SHA256SUMS"), `${digest}  ${archive}\n${"0".repeat(64)}  install.sh\n`);
   // v2.0.1 lists the same bytes under a wrong digest.
   await cp(join(site, "download/v2.0.0", archive), join(site, "download/v2.0.1/doculizer-2.0.1-linux-x64.tar.gz"));
   await writeFile(join(site, "download/v2.0.1/SHA256SUMS"), `${"1".repeat(64)}  doculizer-2.0.1-linux-x64.tar.gz\n`);
 
-  const server = createServer((req, res) => {
-    const file = join(site, decodeURIComponent(new URL(req.url!, "http://x").pathname));
-    stat(file).then((s) => { if (!s.isFile()) throw new Error(); res.writeHead(200); createReadStream(file).pipe(res); }).catch(() => { res.writeHead(404); res.end(); });
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  try {
+  await serve(site, async (base) => {
     const script = join(dir, "online-install.sh");
-    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     await writeFile(script, (await readFile(installer, "utf8")).replace(/^RELEASES=.*$/m, `RELEASES="${base}"`));
 
     let result = await sh(script, [], env);
@@ -150,7 +213,5 @@ test("install.sh downloads the archive SHA256SUMS names and refuses a checksum m
     assert.match(result.stderr, /Checksum mismatch for doculizer-2\.0\.1-linux-x64\.tar\.gz/);
     assert.equal(await installedVersion(dest), "2.0.0");
     assert.deepEqual(await readdir(join(dest, "..")), ["doculizer"], "download folder removed");
-  } finally {
-    server.close();
-  }
+  });
 });
