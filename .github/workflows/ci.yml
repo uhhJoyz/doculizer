@@ -17,7 +17,9 @@ jobs:
       - run: npm run package -- linux-x64 2>&1 | tee -a job.log
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      # Step timeouts (not the job's) so a hang fails the step and the annotation below still runs.
       - run: npm run test:integration 2>&1 | tee -a job.log
+        timeout-minutes: 15
         env:
           TYPST_BIN: build/doculizer-linux-x64/tools/typst
           WORDCRAFT_BIN: build/doculizer-linux-x64/tools/wordcraft-cli
@@ -25,6 +27,7 @@ jobs:
           QPDF_BIN: build/doculizer-linux-x64/tools/qpdf/bin/qpdf
           DOCULIZER_TESSDATA: build/doculizer-linux-x64/tessdata
       - run: build/doculizer-linux-x64/runtime/node build/smoke.mjs "$PWD/build/doculizer-linux-x64" 2>&1 | tee -a job.log
+        timeout-minutes: 10
       # Run logs need a sign-in; the end of the output becomes an annotation anyone can read.
       - if: failure()
         run: echo "::error title=test failed::$(tail -n 80 job.log | tail -c 6000 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{ printf "%s%%0A", $0 }')"
